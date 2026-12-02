@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>页序 · 查找页面</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body hidden>
+    <main id="launcher">
+      <div class="search-field">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"></circle><path d="m15.5 15.5 4.8 4.8"></path></svg>
+        <button id="group-crumb" class="group-crumb" type="button" hidden>
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m12 5-5 5 5 5"></path></svg>
+          <i aria-hidden="true"></i><span id="scope-name"></span>
+        </button>
+        <input id="query" type="text" placeholder="搜索页面、别名或分组" aria-label="搜索页面、别名或分组"
+          role="combobox" aria-autocomplete="list" aria-controls="results" aria-expanded="true"
+          autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button id="clear-query" type="button" class="icon" aria-label="清空搜索" title="清空搜索" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"></path></svg>
+        </button>
+      </div>
+      <div id="result-scroll">
+        <div class="list-heading">
+          <div class="heading-summary">
+            <span id="list-title">最近使用</span><span id="result-count"></span>
+            <button id="open-group" class="plain" type="button" hidden>
+              <span id="group-action-label"></span><kbd id="group-action-key" aria-hidden="true">⌘↵</kbd>
+            </button>
+          </div>
+          <span id="visit-heading" hidden>上次访问</span>
+          <div id="open-sort" hidden>
+            <button id="cycle-sort" type="button"><span id="sort-column">上次访问</span><span id="sort-direction" aria-hidden="true">↕</span></button>
+            <button id="sort-options" type="button" aria-label="选择排序方式" aria-haspopup="menu" aria-expanded="false" aria-controls="sort-menu">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+            </button>
+            <div id="sort-menu" role="menu" aria-label="已打开标签页排序" hidden></div>
+          </div>
+        </div>
+        <div id="results" role="listbox" aria-labelledby="list-title"></div>
+        <div id="empty" hidden><p id="empty-title"></p><button type="button" id="history-action" class="plain" hidden>在 Chrome 浏览记录中查找</button><button id="archive-help" type="button" class="plain" hidden>查看已保存分组的启用方式</button></div>
+      </div>
+      <div id="row-menu" role="menu" aria-label="页面操作" hidden>
+        <button id="name-result" type="button" role="menuitem">给选中页起名 <kbd>F2</kbd></button>
+        <button id="window-result" type="button" role="menuitem">以后在这个窗口打开</button>
+        <button id="forget-result" type="button" role="menuitem">从最近记录移除</button>
+      </div>
+      <footer>
+        <div class="scope-tabs" role="group" aria-label="搜索范围">
+          <button id="all-filter" type="button" aria-pressed="true" title="Tab 切换搜索范围">全部</button>
+          <button id="groups-filter" type="button" aria-pressed="false" title="Tab 切换搜索范围">分组</button>
+          <button id="open-filter" type="button" aria-pressed="false" title="从「全部」按 Shift+Tab 直达">已打开</button>
+        </div>
+        <span class="commands">
+          <span id="scope-key"><kbd>Tab</kbd> 切换范围</span>
+          <span><kbd>↑↓</kbd> 选择</span>
+          <span id="back-hint" hidden><kbd>←</kbd> 返回</span>
+          <span><kbd id="action-hint-key">↵</kbd><span id="action-hint-label">确认</span></span>
+          <span id="close-hint" hidden><kbd id="close-key"></kbd> 关闭</span>
+          <span id="copy-hint" hidden title="复制高亮页面的完整网址。选中搜索文字时复制文字"><kbd id="copy-key"></kbd> 复制网址</span>
+        </span>
+        <span id="closed-notice" role="status" hidden></span>
+        <div class="tools">
+          <button id="edit" title="给这个页面起个好记的名字" class="plain" type="button">给这页起名</button>
+          <button id="settings-button" class="icon" type="button" aria-label="设置" title="设置">
+            <svg aria-hidden="true"><use href="icons/ui.svg#adjustments-horizontal"></use></svg>
+          </button>
+        </div>
+      </footer>
+    </main>
+    <header id="page-header" hidden>
+      <button id="back" class="icon" type="button" aria-label="返回搜索" title="返回搜索">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"></path></svg>
+      </button>
+      <h1 id="heading"></h1>
+    </header>
+    <form id="editor" hidden>
+      <div class="meta"><span id="group-name"></span><span id="source"></span></div>
+      <h2 id="current-name"></h2>
+      <p class="help" id="edit-address" hidden></p>
+      <label id="target-label" for="name-target" hidden>保存位置</label>
+      <select id="name-target" hidden></select>
+      <label for="alias">页面名称</label>
+      <input type="text" id="alias" autocomplete="off" placeholder="给这页起个容易认的名字" />
+      <label id="folder-label" for="name-folder" hidden>书签文件夹</label>
+      <select id="name-folder" hidden></select>
+      <p class="help" id="fallback"></p>
+      <button type="button" class="plain" id="name-mode">仅在本机起名</button>
+      <div class="actions">
+        <button type="button" class="plain" id="clear">清除别名</button
+        ><button class="primary" id="save" type="submit">保存</button>
+      </div>
+    </form>
+    <form id="window-editor" hidden>
+      <h2 id="window-page"></h2>
+      <label for="window-target">打开位置</label>
+      <select id="window-target" required></select>
+      <label id="window-name-label" for="window-name">给窗口起个名字</label>
+      <input id="window-name" maxlength="32" autocomplete="off" placeholder="例如：工作" />
+      <p class="help">页面开着就直接切回；关了再来这里打开。</p>
+      <div class="actions"><button type="button" class="plain" id="unbind-window" hidden>取消固定</button>
+        <button type="submit" class="primary" id="save-window">保存</button></div>
+    </form>
+    <section id="settings" hidden>
+      <div class="first-search">
+        <div><strong id="guide-title">用快捷键找页面</strong><small id="guide-help">输几个字，按回车打开。</small></div>
+        <button type="button" id="bind-search" class="primary" hidden>设置查找快捷键</button>
+        <button type="button" id="try-search" class="plain">直接试用</button>
+      </div>
+      <div class="shortcut">
+        <div class="key-rows">
+          <div><span>Chrome 内找网页</span><kbd id="launch-key"></kbd></div>
+          <div><span>在其他 App 找网页</span><kbd id="global-key"></kbd></div>
+          <div><span>切回上个标签</span><kbd id="previous-key"></kbd></div>
+          <div><span>打开下载文件夹</span><kbd id="download-key"></kbd></div>
+          <div><span>地址栏搜索</span><span><kbd>y</kbd> <kbd>Tab</kbd></span></div>
+        </div>
+        <button type="button" id="shortcuts" class="plain" title="修改 Chrome 快捷键">修改快捷键</button>
+      </div>
+      <label class="setting"><span><strong>搜索浏览历史</strong><small>找回以前看过的网页。</small></span>
+        <input id="history-setting" type="checkbox" role="switch" /></label>
+      <label class="setting"><span><strong>搜索时也找分组</strong><small>输简称或拼音首字母也能找到分组。</small></span>
+        <input id="fuzzy-groups" type="checkbox" role="switch" /></label>
+      <label class="setting"
+        ><span
+          ><strong>回到原来的分组</strong><small>分组开着就归组，关着就只开这一页。</small><small id="archive-note" hidden></small></span
+        ><input type="checkbox" role="switch" id="automatic"
+      /></label>
+      <label id="site-setting" class="setting"
+        ><span><strong id="site-label"></strong><small id="site-origin"></small></span
+        ><input type="checkbox" id="site-rule" role="switch"
+      /></label>
+      <button type="button" id="remove-site" class="plain" hidden></button>
+      <label class="setting"
+        ><span
+          ><strong>在标签上显示别名</strong
+          ><small>优先用别名，其次用书签名。网页也能读到这个名字。</small></span
+        ><input type="checkbox" role="switch" id="native-names"
+      /></label>
+      <label class="setting"><strong>主题颜色</strong>
+        <select id="palette-theme">
+          <option value="pink">粉紫</option>
+          <option value="blue">默认蓝</option>
+          <option value="yellow">香橼黄</option>
+        </select>
+      </label>
+      <details id="old-names" hidden>
+        <summary>把旧别名存到书签 <span id="old-count"></span></summary>
+        <p class="help">逐页选择要保存的名称和书签。保存到账号的书签可以在其他电脑使用。</p>
+        <div id="migration-list"></div>
+      </details>
+      <div class="setting"><span><strong>清理最近访问</strong><small>最多保留 300 页、90 天。清除后仍保留书签和别名。</small></span>
+        <button id="clear-recent" class="plain" type="button">清除记录</button>
+        <span id="confirm-recent" hidden><button id="cancel-recent" class="plain" type="button">取消</button><button id="erase-recent" type="button">确认清除</button></span></div>
+    </section>
+    <p id="status" role="status" hidden></p>
+  </body>
+</html>

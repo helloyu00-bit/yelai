@@ -1,0 +1,111 @@
+{
+  "manifest_version": 3,
+  "name": "页序 · 标签别名与自动归组",
+  "version": "1.20.0",
+  "minimum_chrome_version": "116",
+  "description": "在 Chrome 地址栏按熟悉的名字找页面，切回已打开的标签，或打开并找回原分组。",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "页序设置",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    },
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "bookmarks",
+    "favicon",
+    "storage",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "incognito": "not_allowed",
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "commands": {
+    "find-page": {
+      "suggested_key": {
+        "default": "Alt+K",
+        "mac": "Command+K"
+      },
+      "description": "在当前窗口中央查找页面"
+    },
+    "previous-tab": {
+      "suggested_key": {
+        "default": "Alt+J",
+        "mac": "Command+Comma"
+      },
+      "description": "切回上一个使用的标签页"
+    },
+    "open-download-folder": { "description": "打开下载文件夹" },
+    "find-page-global": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+9",
+        "mac": "Command+Shift+K"
+      },
+      "description": "从任意应用唤出页序",
+      "global": true
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "restore-guard.js"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js",
+        "palette-host.js"
+      ],
+      "all_frames": false,
+      "match_about_blank": true,
+      "run_at": "document_start"
+    }
+  ],
+  "omnibox": {
+    "keyword": "y"
+  },
+  "optional_permissions": [
+    "history",
+    "downloads"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "popup.html"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ]
+}
