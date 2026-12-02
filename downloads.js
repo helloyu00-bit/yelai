@@ -1,3 +1,7 @@
+const themes = ['neutral', 'pink', 'blue', 'yellow'];
+chrome.storage.local.get('paletteTheme').then(stored => {
+  document.documentElement.dataset.theme = themes.includes(stored.paletteTheme) ? stored.paletteTheme : 'pink';
+}).catch(() => {});
 document.getElementById('cancel').onclick = () => window.close();
 document.getElementById('allow').onclick = async () => {
   try {

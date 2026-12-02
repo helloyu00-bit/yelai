@@ -154,7 +154,7 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
               let hNum = packet["height"] as? NSNumber else { return nil }
         let x = CGFloat(xNum.doubleValue), y = CGFloat(yNum.doubleValue)
         let w = CGFloat(wNum.doubleValue), h = CGFloat(hNum.doubleValue)
-        let width = min(w, 768), height = min(h, 500)
+        let width = min(w, 768), height = min(h, 504)
         let maxY = NSScreen.screens.first?.frame.maxY ?? 0
         return NSRect(x: x + (w - width) / 2, y: maxY - y - (h + height) / 2, width: width, height: height)
     }
@@ -206,7 +206,9 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
         web = WKWebView(frame:NSRect(origin:.zero,size:rect.size), configuration:config)
         web.navigationDelegate = self
         web.wantsLayer = true
-        web.layer?.cornerRadius = 14
+        web.layer?.cornerRadius = 16
+        web.layer?.borderWidth = 1
+        web.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         web.layer?.masksToBounds = true
         window.contentView = web
         web.load(URLRequest(url:URL(string:origin+"/popup.html?mode=native")!))

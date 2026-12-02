@@ -105,7 +105,7 @@ let openOrder = Object.hasOwn(openTabOrders, initialOrder) ? initialOrder : 'nat
 let nativeRows = [];
 let filter = resumed ? (resumed.scope ?? 'open') : 'all', scopedGroup, parentList = resumed?.parentView;
 let copyOwner = resumed?.copiesOf, editReturn, menuRow, archiveUnavailable = false;
-let navigatingRows = false, selectedByUser;
+let navigatingRows = false, selectedByUser, keyboardNavAt = 0;
 let searchRevision = 0, lookup, pendingQuery;
 let choosing = false, composing = false;
 let closing = false, closedTimer;
@@ -645,7 +645,7 @@ function select(index, scroll = false) {
   if (index >= results.childElementCount) appendBatch(index + 1);
   results.children[selection]?.setAttribute('aria-selected', 'false');
   selection = index;
-  $('close-hint').hidden = !canClose(rows[index]);
+  syncCloseHint(rows[index]);
   const option = results.children[selection];
   paintResultActions();
   if (!option) {
@@ -742,6 +742,8 @@ sortMenu.addEventListener('focusout', event => {
   if (event.relatedTarget && !sortMenu.contains(event.relatedTarget) && event.relatedTarget !== sortButton)
     hideSortMenu();
 });
+sortMenu.addEventListener('pointermove', event => aimMenu(sortMenu, event));
+$('row-menu').addEventListener('pointermove', event => aimMenu($('row-menu'), event));
 
 function paintScope() {
   $('launcher').dataset.scope = filter;
@@ -763,7 +765,7 @@ function paintScope() {
     crumb.title = '← ' + back;
     crumb.setAttribute('aria-label', back + '，当前：' + name);
   }
-  $('close-hint').hidden = !canClose(rows[selection]);
+  syncCloseHint(rows[selection]);
   if (filter === 'open') query.setAttribute('aria-description', '上下键选择，回车切换，' + closeShortcut + ' 关闭选中的标签页，' + sortShortcut + ' 选择排序方式');
   else query.removeAttribute('aria-description');
   paintResultActions();
@@ -1000,8 +1002,9 @@ function paintResults(response, key, resetPosition = false, stage = '') {
   if (!rows.length && stage === 'partial') $('empty-title').textContent = '正在查找更多页面…';
   $('history-action').hidden = stage === 'partial' || filter !== 'all' || allowHistory || !query.value.trim();
   resultScroll.scrollTop = continuation?.scrollTop ?? (returning && next >= 0 ? returning.scrollTop : sameSearch ? previousScroll : 0);
+  if (continuation) navigatingRows = true;
   select(next >= 0 ? next : rows.length ? 0 : -1, !!(continuation || returning) && next >= 0);
-  if (continuation) { navigatingRows = true; if (!continuation.afterEdit) showClosedNotice(); }
+  if (continuation && !continuation.afterEdit) showClosedNotice();
   $('archive-help').hidden = !archiveUnavailable || !listingGroups() || !!rows.length;
 }
 
@@ -1113,21 +1116,30 @@ function hideRowMenu(focus = false) {
   menuRow = undefined;
   if (focus) query.focus({ preventScroll: true });
 }
-function showRowMenu(index) {
+function showRowMenu(index, point) {
   const row = rows[index];
   if (!nameable(row) || renderedQuery !== searchKey()) return;
   select(index);
   selectedByUser = renderedQuery;
   menuRow = row;
   const button = results.children[index]?.querySelector('.row-more');
-  if (!button) return;
-  const menu = $('row-menu'), rect = button.getBoundingClientRect();
+  if (!button && !point) return;
+  const menu = $('row-menu');
+  const rect = button?.getBoundingClientRect();
   $('window-result').textContent = row.windowName ? '更改打开窗口' : row.liveWindowName ? '以后在「' + row.liveWindowName + '」窗口打开' : '以后在这个窗口打开';
   $('forget-result').hidden = !row.localVisit;
   menu.hidden = false;
-  menu.style.left = Math.max(4, Math.min(rect.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 4)) + 'px';
-  menu.style.top = (rect.bottom + menu.offsetHeight < innerHeight ? rect.bottom : rect.top - menu.offsetHeight) + 'px';
+  const width = menu.offsetWidth, height = menu.offsetHeight;
+  const anchorX = point ? point.x : rect.right - width;
+  const anchorY = point ? point.y : rect.bottom;
+  menu.style.left = Math.max(4, Math.min(anchorX, innerWidth - width - 4)) + 'px';
+  const below = point ? anchorY + height < innerHeight : rect.bottom + height < innerHeight;
+  menu.style.top = (below ? anchorY : (point ? point.y - height : rect.top - height)) + 'px';
   $('name-result').focus({ preventScroll: true });
+}
+function aimMenu(menu, event) {
+  const item = event.target.closest('button:not([hidden])');
+  if (item && menu.contains(item) && document.activeElement !== item) item.focus({ preventScroll: true });
 }
 $('name-result').onclick = () => { const row = menuRow; hideRowMenu(); if (row) void editName(row); };
 let groupDraft;
@@ -1286,7 +1298,10 @@ document.addEventListener('pointerdown', event => {
 });
 results.addEventListener('contextmenu', event => {
   const opt = event.target.closest('[role=option]');
-  if (opt && nameable(rows[Number(opt.dataset.index)])) { event.preventDefault(); showRowMenu(Number(opt.dataset.index)); }
+  if (opt && nameable(rows[Number(opt.dataset.index)])) {
+    event.preventDefault();
+    showRowMenu(Number(opt.dataset.index), { x: event.clientX, y: event.clientY });
+  }
 });
 function confirmClear(show) {
   $('clear-recent').hidden = show;
@@ -1299,6 +1314,9 @@ $('erase-recent').onclick = async () => {
   try { await call('forget-recent', { all: true }); confirmClear(false); tell('已清除页序本机最近记录'); }
   catch (error) { tell(error.message); }
 };
+function syncCloseHint(row) {
+  $('close-hint').hidden = !canClose(row) || !!(query.value && !navigatingRows);
+}
 function canClose(row) {
   return (filter === 'open' || filter === 'all') && !merged(row) && Number.isInteger(row?.tabId);
 }
@@ -1383,8 +1401,9 @@ query.addEventListener('keydown', async (event) => {
     const button = $('empty').querySelector('button:not([hidden])');
     if (button) { event.preventDefault(); button.focus(); return; }
   }
-  if (event.key === 'Tab' && !event.metaKey && !event.altKey && !event.ctrlKey && !scopedGroup && !copyOwner) {
+  if (event.key === 'Tab' && !event.metaKey && !event.altKey && !event.ctrlKey) {
     event.preventDefault();
+    if (scopedGroup || copyOwner) return;
     const step = event.shiftKey ? -1 : 1;
     if (!event.repeat) changeScope(scopes[(scopes.indexOf(filter) + step + scopes.length) % scopes.length], undefined, query.value);
     return;
@@ -1433,8 +1452,11 @@ query.addEventListener('keydown', async (event) => {
     selectedByUser = key;
     const index = (selection + step + totalRows) % totalRows;
     if (index >= rows.length && !(await ensureRows(index + 1))) return;
-    if (renderedQuery === key && searchKey() === key) select(index, true);
-    navigatingRows = true;
+    if (renderedQuery === key && searchKey() === key) {
+      navigatingRows = true;
+      keyboardNavAt = performance.now();
+      select(index, true);
+    }
   }
 });
 
@@ -1467,6 +1489,7 @@ $('clear-query').onclick = () => {
   startSearch();
 };
 results.addEventListener('pointermove', (event) => {
+  if (performance.now() - keyboardNavAt < 140) return;
   if (!event.movementX && !event.movementY) return;
   const option = event.target.closest('[role=option]');
   if (option && renderedQuery === searchKey()) {

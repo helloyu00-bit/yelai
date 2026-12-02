@@ -27,10 +27,15 @@
         max-width: none; max-height: none; overflow: hidden; isolation: isolate;
         background: #fafaf9; color-scheme: light dark; border: 1px solid rgba(25,25,25,.10);
         border-radius: 16px; box-shadow: 0 18px 56px rgba(0,0,0,.19), 0 3px 12px rgba(0,0,0,.07);
-        opacity: 0;
+        opacity: 0; transform: translateY(-4px) scale(0.985);
+        transition: opacity 120ms cubic-bezier(0.16, 1, 0.3, 1), transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
       }
-      dialog::backdrop { background: transparent; }
-      dialog[data-ready] { opacity: 1; }
+      dialog::backdrop { background: transparent; transition: background-color 120ms ease; }
+      dialog[data-ready] { opacity: 1; transform: none; }
+      @media (prefers-reduced-motion: reduce) {
+        dialog, dialog::backdrop { transition: none; }
+        dialog { transform: none; }
+      }
       dialog[data-ready]::backdrop { background: rgba(36,36,41,.18); }
       iframe { display: block; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; }
       @media (prefers-color-scheme: dark) {

@@ -56,7 +56,7 @@ async function handle(request, session) {
     case 'visits': return chrome.history?.getVisits({url:data.url}) ?? [];
     case 'preferences': return chrome.storage.local.get(['openTabOrder','paletteTheme']);
     case 'setPreference':
-      if (['pink','blue','yellow'].includes(data.paletteTheme)) await chrome.storage.local.set({paletteTheme:data.paletteTheme});
+      if (['neutral','pink','blue','yellow'].includes(data.paletteTheme)) await chrome.storage.local.set({paletteTheme:data.paletteTheme});
       else if (['native','visit-desc','visit-asc','open-desc','open-asc'].includes(data.openTabOrder))
         await chrome.storage.local.set({openTabOrder:data.openTabOrder});
       else throw Error('无效的偏好设置');

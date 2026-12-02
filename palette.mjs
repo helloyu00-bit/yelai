@@ -85,7 +85,7 @@ async function retire(previous) {
 
 async function openDetached(tab, window, token, resume) {
   const width = Math.min(768, window.width);
-  const height = Math.min(500, window.height);
+  const height = Math.min(504, window.height);
   const bounds = {
     width, height,
     left: window.left + Math.round((window.width - width) / 2),

@@ -1,5 +1,6 @@
 {
   "name": "yexu-macos-archive",
+  "version": "1.22.0",
   "private": true,
   "dependencies": {
     "classic-level": "3.0.0"
