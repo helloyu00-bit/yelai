@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { migrationPreview, nameDetails, savePageName } from '../naming.mjs';
+import { MAX_ORIGINAL_TITLES, migrationPreview, nameDetails, rememberOriginal, savePageName } from '../naming.mjs';
 import { indexBookmarks, matchingBookmarks } from '../model.mjs';
 
 const url = 'https://reports.test/view?project=17';
@@ -80,4 +80,33 @@ test('a managed bookmark allows a personal copy, and an unchanged title can be a
   assert.equal((await nameDetails(url)).marks.length, 2);
   await savePageName(url, { ...existing, expectedAlias: '', name: '团队周报' });
   assert.equal((await nameDetails(url)).selectedId, '4');
+});
+
+test('rememberOriginal skips unchanged writes and evicts oldest titles above 1500 entries', async () => {
+  const initial = {};
+  for (let i = 0; i < MAX_ORIGINAL_TITLES; i++) initial[`https://reports.test/item/${i}`] = `标题 ${i}`;
+  const { stored } = setup([], { originalTitles: initial });
+  let writes = 0;
+  const baseSet = globalThis.chrome.storage.local.set;
+  globalThis.chrome.storage.local.set = async patch => {
+    writes++;
+    return baseSet(patch);
+  };
+
+  await rememberOriginal('https://reports.test/item/0', '  标题 0  ');
+  assert.equal(writes, 0);
+
+  await rememberOriginal('https://reports.test/item/0', '新标题 0');
+  assert.equal(writes, 1);
+  assert.equal(Object.keys(stored.originalTitles).length, MAX_ORIGINAL_TITLES);
+
+  await rememberOriginal('https://reports.test/item/1500', '标题 1500');
+  await rememberOriginal('https://reports.test/item/1501', '标题 1501');
+  assert.equal(writes, 3);
+  assert.equal(Object.keys(stored.originalTitles).length, MAX_ORIGINAL_TITLES);
+  assert.equal('https://reports.test/item/1' in stored.originalTitles, false);
+  assert.equal('https://reports.test/item/2' in stored.originalTitles, false);
+  assert.equal(stored.originalTitles['https://reports.test/item/0'], '新标题 0');
+  assert.equal(stored.originalTitles['https://reports.test/item/3'], '标题 3');
+  assert.equal(stored.originalTitles['https://reports.test/item/1501'], '标题 1501');
 });

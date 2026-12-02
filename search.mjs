@@ -1,9 +1,9 @@
-import { matchFields, searchTerms } from './matching.mjs';
+import { ensurePinyin, matchFields, searchTerms } from './matching.mjs';
 import { archiveKey, pageKey } from './identity.mjs';
 import { COLORS, canGroup, groupName, indexBookmarks, preferredBookmark, savedHome } from './model.mjs';
-import { archiveState, readSavedGroupMembers, savedSearchIndex } from './native.mjs';
+import { archiveState, peekSavedSearchIndex, readSavedGroupMembers, savedSearchIndex } from './native.mjs';
 
-import { recentPages, rememberPage, recordClosure, forgetRecentPages, RECENT_LIFETIME } from './recent.mjs';
+import { recentPages, rememberPage, recordClosure, forgetRecentPages, monotonicNow, RECENT_LIFETIME } from './recent.mjs';
 
 let catalog, normalWindows, treeIndex, historyAllowed;
 let openingWrites = Promise.resolve();
@@ -71,6 +71,7 @@ function bookmarks() {
 
 const accessTimes = new Map();
 let accessReady,
+  accessTimer,
   accessTail = Promise.resolve();
 function hydrateAccess() {
   return (accessReady ??= chrome.storage.session
@@ -85,15 +86,22 @@ function hydrateAccess() {
       throw error;
     }));
 }
-function saveAccess() {
+function flushAccess() {
+  clearTimeout(accessTimer);
+  accessTimer = undefined;
   accessTail = accessTail
     .catch(() => {})
     .then(() =>
-      chrome.storage.session.set({
+      chrome.storage.session?.set({
         searchTabAccess: [...accessTimes].sort((a, b) => b[1] - a[1]).slice(0, 500),
       }),
     );
   accessTail.catch(() => {});
+}
+function saveAccess() {
+  clearTimeout(accessTimer);
+  accessTimer = setTimeout(flushAccess, 300);
+  accessTimer.unref?.();
 }
 async function accessed(tab, at) {
   if (!exposed(tab) || !(await knownWindows()).has(tab.windowId)) return;
@@ -130,7 +138,7 @@ export function installPageSearch(historyChanged = () => {}) {
   });
   const activate = ({ tabId }) => {
     refresh();
-    const at = performance.timeOrigin + performance.now();
+    const at = monotonicNow();
     const eventWindow = focusedWindowId;
     chrome.tabs
       .get(tabId)
@@ -145,7 +153,7 @@ export function installPageSearch(historyChanged = () => {}) {
   chrome.windows.onFocusChanged.addListener((id) => {
     focusedWindowId = id;
     if (id < 0) return;
-    const at = performance.timeOrigin + performance.now();
+    const at = monotonicNow();
     chrome.tabs
       .query({ windowId: id, active: true })
       .then(([tab]) => tab && accessed(tab, at))
@@ -237,6 +245,54 @@ function entryFor(map, url) {
   return map.get(key);
 }
 
+async function recoverNamedWindows(tabs, rawNamed, pageWindows, validWindowIds) {
+  const named = { ...(rawNamed || {}) };
+  let dirty = false;
+  if (validWindowIds) {
+    for (const id of Object.keys(named)) {
+      if (!validWindowIds.has(Number(id))) {
+        delete named[id];
+        dirty = true;
+      }
+    }
+  }
+  const boundEntries = pageWindows ? Object.entries(pageWindows) : [];
+  if (boundEntries.length && tabs?.length) {
+    const usedNames = new Set(Object.values(named));
+    const votes = new Map();
+    const seenPerWin = new Map();
+    for (const tab of tabs) {
+      if (named[tab.windowId]) continue;
+      const key = identity(tabAddress(tab));
+      const wanted = key && pageWindows[key];
+      if (!wanted || usedNames.has(wanted)) continue;
+      const seenKey = tab.windowId + '\0' + key;
+      if (seenPerWin.has(seenKey)) continue;
+      seenPerWin.set(seenKey, true);
+      const winVotes = votes.get(wanted) || new Map();
+      winVotes.set(tab.windowId, (winVotes.get(tab.windowId) || 0) + 1);
+      votes.set(wanted, winVotes);
+    }
+    const candidates = [];
+    for (const [label, winVotes] of votes) {
+      const ranked = [...winVotes.entries()].sort((a, b) => b[1] - a[1]);
+      if (ranked.length === 1 || ranked[0][1] > ranked[1][1]) {
+        candidates.push({ label, windowId: ranked[0][0], count: ranked[0][1] });
+      }
+    }
+    candidates.sort((a, b) => b.count - a.count);
+    for (const { label, windowId } of candidates) {
+      if (!named[windowId] && !usedNames.has(label)) {
+        named[windowId] = label;
+        usedNames.add(label);
+        dirty = true;
+      }
+    }
+  }
+  if (dirty) await chrome.storage.session?.set({ namedWindows: named }).catch(() => {});
+  return named;
+}
+
 async function buildCatalog() {
   const [tabs, groups, index, state, recent, { namedWindows }] = await Promise.all([
     liveTabs(),
@@ -247,7 +303,7 @@ async function buildCatalog() {
     chrome.storage.session.get({ namedWindows: {} }),
     hydrateAccess(),
   ]);
-  state.namedWindows = namedWindows;
+  state.namedWindows = await recoverNamedWindows(tabs, namedWindows, state.pageWindows);
   const pages = new Map();
   for (const r of recent.values()) {
     if (r.lastAccessed >= Date.now() - RECENT_LIFETIME) Object.assign(entryFor(pages, r.url), r, { recentVisit: true });
@@ -300,10 +356,14 @@ function preferred(tabs, windowId, id) {
   )[0];
 }
 
-function describeResult(entry, windowId, data, historicalTitles) {
+function describeResult(entry, windowId, data, historicalTitles, preferAlternate = false) {
   const bound = data.state.pageWindows?.[identity(entry.url)];
   const inBoundWindow = bound && entry.tabs.filter(tab => data.state.namedWindows?.[tab.windowId] === bound);
-  const tab = preferred(inBoundWindow?.length ? inBoundWindow : entry.tabs, windowId);
+  const candidates = inBoundWindow?.length ? inBoundWindow : entry.tabs;
+  const nonCurrent = preferAlternate && candidates.length > 1
+    ? candidates.filter(t => !(t.active && t.windowId === windowId))
+    : [];
+  const tab = preferred(nonCurrent.length ? nonCurrent : candidates, windowId);
   const liveGroup = data.groups.get(tab?.groupId);
   const home = savedHome(entry.url, data.state) || entry.savedGroup;
   const group = liveGroup ? groupName(liveGroup) : home?.name || '';
@@ -342,6 +402,7 @@ function describeResult(entry, windowId, data, historicalTitles) {
               ? '最近浏览'
               : bound ? '已固定窗口' : '已存分组',
     open: !!tab,
+    audible: entry.tabs.some(t => !!t.audible),
     copies: entry.tabs.length,
     localVisit: !!entry.recentVisit,
     current: !!tab?.active && tab.windowId === windowId,
@@ -370,10 +431,11 @@ function searchableFields(entry, result, historicalTitles) {
   const fields = new Map();
   for (const [value, weight] of ordered) {
     if (!value) continue;
-    const label = normalized(value);
-    if (!fields.has(label)) fields.set(label, weight);
+    const raw = String(value);
+    const label = normalized(raw);
+    if (!fields.has(label)) fields.set(label, [weight, raw]);
   }
-  return [...fields];
+  return [...fields].map(([label, [weight, raw]]) => [label, weight, raw]);
 }
 
 // Only catalog entries are retained by these weak keys. Closed pages have no
@@ -384,7 +446,7 @@ function resultFor(entry, query, terms, windowId, data, historicalTitles, exactA
   if (!query && !includeClosed && !entry.tabs.length && !exactAddress) return null;
   const cacheable = query && !entry.tabs.length && !historicalTitles.length && data.pages?.get(entry.key) === entry;
   const cached = cacheable && closedSearchRows.get(entry);
-  const result = cached?.result || describeResult(entry, windowId, data, historicalTitles);
+  const result = cached?.result || describeResult(entry, windowId, data, historicalTitles, !query && !includeClosed);
   if (exactAddress) return { result, score: 1000 };
   if (!query) return { result, score: result.current ? -1 : 1 };
   const fields = cached?.fields || searchableFields(entry, result, historicalTitles);
@@ -393,15 +455,19 @@ function resultFor(entry, query, terms, windowId, data, historicalTitles, exactA
   if (!match) return null;
   if (fields.some(([s, w]) => w >= 4 && s === query)) match.score += 30;
   if (result.open) match.score += 5;
+  let decorated = result;
   const hasAlternate = entry.marks.length > 1 && result.source !== '别名';
-  if ((hasAlternate || result.original) && !matchFields([[normalized(result.title), 5]], terms)) {
-    const alternate = hasAlternate && entry.marks.find(mark => mark.title && matchFields([[normalized(mark.title), 5]], terms));
-    if (alternate)
-      return { result: { ...result, title: alternate.title }, ...match };
-    if (result.original && matchFields([[normalized(result.original), 4]], terms))
-      return { result: { ...result, matchedOriginal: result.original }, ...match };
+  if ((hasAlternate || result.original) && !matchFields([[normalized(result.title), 5, result.title]], terms)) {
+    const alternate = hasAlternate && entry.marks.find(mark => mark.title && matchFields([[normalized(mark.title), 5, mark.title]], terms));
+    if (alternate) decorated = { ...decorated, title: alternate.title };
+    else if (result.original && matchFields([[normalized(result.original), 4, result.original]], terms))
+      decorated = { ...decorated, matchedOriginal: result.original };
   }
-  return { result, ...match };
+  if (entry.marks.some(m => m.folder) && !matchFields(fields.filter(([, w]) => w !== 2), terms)) {
+    const folderHit = entry.marks.find(m => m.folder && matchFields([[normalized(m.folder), 2, m.folder]], terms));
+    if (folderHit) decorated = { ...decorated, matchedFolder: folderHit.folder };
+  }
+  return { result: decorated, ...match };
 }
 
 async function historyForText(text, limit) {
@@ -419,7 +485,7 @@ function resetHistoryIndex() { historyIndex = undefined; historyRevision++; }
 function recentHistoryTitles() {
   if (!historyIndex || Date.now() - historyIndex.at > 120000) {
     const read = chrome.history.search({ text: '', startTime: Date.now() - RECENT_LIFETIME, maxResults: 2000 })
-      .then(hits => hits.filter(h => h.title && webAddress(h.url)).map(hit => ({ hit, title: normalized(hit.title) })));
+      .then(hits => hits.filter(h => h.title && webAddress(h.url)).map(hit => ({ hit, title: normalized(hit.title), raw: hit.title })));
     historyIndex = { at: Date.now(), read };
     read.catch(() => { if (historyIndex?.read === read) historyIndex = undefined; });
   }
@@ -429,15 +495,16 @@ async function historyMatches(query, limit) {
   if (!query) return [];
   historyAllowed ??= chrome.permissions.contains({ permissions: ['history'] });
   if (!(await historyAllowed) || !chrome.history) return [];
-  const terms = query.split(/\s+/);
-  const variants = [...new Set([query, ...(terms.length > 1 ? terms.slice(0, 3) : [])])];
+  const rawTerms = query.split(/\s+/);
+  const variants = [...new Set([query, ...(rawTerms.length > 1 ? rawTerms.slice(0, 3) : [])])];
   try {
     const revision = historyRevision, terms = searchTerms(query);
+    await ensurePinyin(terms);
     const [hits, index] = await Promise.all([Promise.all(variants.map(text => historyForText(text, limit))),
       terms.some(t => t.phonetic || t.ideographs) ? recentHistoryTitles() : []]);
     if (revision !== historyRevision) return [];
     return [...hits.flat().filter(r => webAddress(r.url)),
-      ...index.filter(row => matchFields([[row.title, 4]], terms)).map(row => row.hit)];
+      ...index.filter(row => matchFields([[row.title, 4, row.raw]], terms)).map(row => row.hit)];
   } catch {
     return [];
   } // Permission may be revoked while a request is running.
@@ -461,12 +528,13 @@ function archivePages(members, groups) {
   return pages;
 }
 
-export async function searchPages(text, windowId, limit = Infinity, { palette = false, local = false } = {}) {
+export async function searchPages(text, windowId, limit = Infinity, { palette = false, local = false, fastArchive = false } = {}) {
   const query = normalized(text);
   const terms = searchTerms(query);
+  await ensurePinyin(terms);
   limit = Math.max(1, Number(limit) || 1);
   const [data, history, members] = await Promise.all([pageCatalog(), local ? [] : historyMatches(query, limit),
-    query && !local ? savedSearchIndex() : []]);
+    query && !local ? (fastArchive ? peekSavedSearchIndex() : savedSearchIndex()) : []]);
   const archived = members.length ? archivePages(members, data.state.archiveGroups) : new Map();
   const extras = new Map(), historyByKey = new Map();
   for (const hit of history) {
@@ -514,7 +582,7 @@ export async function searchPages(text, windowId, limit = Infinity, { palette = 
       const label = normalized(name);
       if (label === query) return { tier: 0, score: 85 };
       if (!data.state.fuzzyGroups || query.length < 2) return null;
-      const hit = matchFields([[label, 5]], terms);
+      const hit = matchFields([[label, 5, name]], terms);
       return hit && hit.tier <= 1 ? { tier: hit.tier, score: hit.score + 6 } : null;
     };
     if ([...data.groups.values(), ...Object.values(data.state.archiveGroups)].some(g => groupHit(g.name || groupName(g)))) {
@@ -564,13 +632,13 @@ async function activateLive(tab, active, sourceWindowId) {
     // does not emit a tab activation for a cross-window focus change.
     const [origin] = await chrome.tabs.query({ windowId: sourceWindowId, active: true });
     if (origin && origin.id !== tab.id)
-      await accessed(origin, performance.timeOrigin + performance.now());
+      await accessed(origin, monotonicNow());
     const win = await chrome.windows.get(tab.windowId);
     const updated = await chrome.tabs.update(tab.id, { active: true });
     if (win.state === 'minimized') await chrome.windows.update(updated.windowId, { state: 'normal' });
     await chrome.windows.update(updated.windowId, { focused: true });
     focusedWindowId = updated.windowId;
-    await accessed(updated, performance.timeOrigin + performance.now());
+    await accessed(updated, monotonicNow());
   }
   return { tabId: tab.id, windowId: tab.windowId, created: false };
 }
@@ -583,12 +651,16 @@ function serializeAction(fn) {
 
 // Window IDs last for one Chrome session. Only the page-to-name preference is permanent.
 export async function windowChoices(url, windowId) {
-  const [windows, { namedWindows }, { pageWindows }] = await Promise.all([
+  const [windows, { namedWindows: rawNamed }, { pageWindows }] = await Promise.all([
     chrome.windows.getAll({ populate: true, windowTypes: ['normal'] }),
     chrome.storage.session.get({ namedWindows: {} }),
     chrome.storage.local.get({ pageWindows: {} }),
   ]);
-  const choices = windows.filter(win => !win.incognito).map(win => ({
+  const normal = windows.filter(win => !win.incognito);
+  const populatedTabs = normal.flatMap(win => (win.tabs || []).map(tab => ({ ...tab, windowId: win.id })));
+  const allTabs = populatedTabs.length ? populatedTabs : await liveTabs();
+  const namedWindows = await recoverNamedWindows(allTabs, rawNamed, pageWindows, new Set(normal.map(w => w.id)));
+  const choices = normal.map(win => ({
     id: win.id, name: namedWindows[win.id] || '', current: win.id === windowId,
     title: win.tabs?.find(tab => tab.active)?.title || 'Chrome 窗口',
   }));
@@ -656,7 +728,11 @@ export function openSearchPage(choice, windowId, { active = true } = {}) {
     const bound = state.pageWindows[key];
     let namedWindows;
     if (bound) {
-      ({ namedWindows } = await chrome.storage.session.get({ namedWindows: {} }));
+      const [{ namedWindows: rawNamed }, currentTabs] = await Promise.all([
+        chrome.storage.session.get({ namedWindows: {} }),
+        liveTabs(),
+      ]);
+      namedWindows = await recoverNamedWindows(currentTabs, rawNamed, state.pageWindows, new Set(wins.keys()));
       destination = [...wins.values()].find(win => namedWindows[win.id] === bound);
     }
     const home = savedHome(url, { ...state, ...archive });
@@ -720,6 +796,7 @@ export async function searchOpenTabs(text, windowId, copiesOf) {
     }));
   const query = normalized(text);
   const terms = searchTerms(query);
+  await ensurePinyin(terms);
   const copies = new Map();
   const windows = [...new Set(data.tabs.map(tab => tab.windowId))]
     .filter(id => id !== windowId).sort((a, b) => a - b);
@@ -747,7 +824,7 @@ export async function searchOpenTabs(text, windowId, copiesOf) {
       location.push(windows.length === 1 ? '其他窗口' : '窗口 ' + (windows.indexOf(tab.windowId) + 2));
     }
     if (copies.get(key || url) > 1) location.push('第 ' + (tab.index + 1) + ' 张');
-    rows.push({ ...hit.result, url, lastAccessed: access(tab), openedAt: openings[openingKey(tab.id)] || 0, pinned: tab.pinned,
+    rows.push({ ...hit.result, url, audible: !!tab.audible, lastAccessed: access(tab), openedAt: openings[openingKey(tab.id)] || 0, pinned: tab.pinned,
       tabLocation: location.join(' · ') });
   }
   return rows;
@@ -827,10 +904,11 @@ export async function searchGroups(query, windowId) {
   const { byKey } = await groupDirectory(windowId);
   const text = normalized(query);
   const terms = searchTerms(text);
+  await ensurePinyin(terms);
   const result = [];
   for (const group of byKey.values()) {
     const name = normalized(group.name);
-    const match = matchFields([[name, 5]], terms);
+    const match = matchFields([[name, 5, group.name]], terms);
     if (match) result.push({ group, match, exact: name === text });
   }
   result.sort((a, b) => a.match.tier - b.match.tier || Number(b.exact) - Number(a.exact)
@@ -866,12 +944,13 @@ async function rowsInGroup(group, data, query, windowId, fresh = false) {
     : await membersOf(group.savedId, data, fresh);
   const rows = [];
   const terms = searchTerms(query);
+  await ensurePinyin(terms);
   for (const record of records) {
     const key = identity(record.url);
     if (!key) {
       const tab = record.tab;
       if (tab && (!query || normalized(tab.title + ' ' + record.url).includes(query) ||
-          matchFields([[normalized(tab.title), 4], [normalized(record.url), 1]], terms))) {
+          matchFields([[normalized(tab.title), 4, tab.title], [normalized(record.url), 1, record.url]], terms))) {
         rows.push({ key: 'tab/' + tab.id, url: record.url, title: tab.title || record.url || '新标签页',
           group: group.name, color: group.color, source: '标签页', open: true, tabId: tab.id,
           windowId: tab.windowId, current: tab.active && tab.windowId === windowId,
@@ -910,7 +989,7 @@ export async function chooseGroupPage(key, choice, windowId) {
   return openSearchPage(row, windowId);
 }
 
-export async function openGroup(key, windowId) {
+export async function openGroup(key, windowId, { confirmed = false } = {}) {
   const { group, data } = await resolveGroup(key, windowId);
   if (group.live) {
     const candidates = (await liveTabs()).filter(tab => group.liveIds.includes(tab.groupId));
@@ -920,12 +999,149 @@ export async function openGroup(key, windowId) {
     if (!tab) throw Error('这个分组刚刚关闭，请重新选择。');
     await chrome.tabGroups.update(tab.groupId, { collapsed: false });
     await activateLive(tab, true, windowId);
-    return;
+    return { opened: 0, live: true };
   }
   const rows = await rowsInGroup(group, data, '', windowId, true);
   const distinct = new Map(rows.map(row => [row.key, row]));
   if (!distinct.size) throw Error('这个分组没有可打开的网页。');
-  // Only an explicit whole-group action opens multiple pages. Existing tabs keep their state.
-  for (const row of distinct.values()) await openSearchPage(row, windowId, { active: false });
+  const currentLive = await liveTabs();
+  const liveKeys = new Set(currentLive.map(t => identity(tabAddress(t))));
+  const missing = [...distinct.values()].filter(row => !liveKeys.has(row.key) && webAddress(row.url));
+  if (!confirmed && missing.length > 12) {
+    return { confirmRequired: true, count: missing.length, total: distinct.size, name: group.name };
+  }
+  if (missing.length) {
+    const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+    const wins = new Map(windows.filter(w => !w.incognito).map(w => [w.id, w]));
+    const dest = wins.get(windowId) || [...wins.values()].find(w => w.focused) || [...wins.values()][0];
+    if (!dest) throw Error('请先打开普通 Chrome 窗口。');
+    const createdIds = [];
+    for (const row of missing) {
+      const tab = await chrome.tabs.create({ url: webAddress(row.url), windowId: dest.id, active: false });
+      if (tab?.id != null) createdIds.push(tab.id);
+    }
+    if (createdIds.length && chrome.tabs.group) {
+      const savedEntry = data.state.archiveGroups?.[group.savedId];
+      const rawColor = savedEntry?.color && Object.hasOwn(COLORS, savedEntry.color) ? savedEntry.color : 'blue';
+      const gid = await chrome.tabs.group({ tabIds: createdIds, createProperties: { windowId: dest.id } }).catch(() => null);
+      if (gid != null) {
+        await chrome.tabGroups?.update?.(gid, { title: group.name, color: rawColor, collapsed: false })?.catch?.(() => {});
+      }
+    }
+    refresh();
+  }
   await openSearchPage(rows[0], windowId);
+  return { opened: missing.length };
+}
+
+export async function groupChoicesForRow(row, windowId) {
+  const url = webAddress(row?.url);
+  if (!url) throw Error('这个页面暂时无法归组。');
+  const [groups, windows, { groupColors }, tab] = await Promise.all([
+    chrome.tabGroups.query({}),
+    chrome.windows.getAll({ windowTypes: ['normal'] }),
+    chrome.storage.local.get({ groupColors: {} }),
+    Number.isInteger(row.tabId) ? chrome.tabs.get(row.tabId).catch(() => null) : null,
+  ]);
+  const normalIds = new Set(windows.filter(w => !w.incognito).map(w => w.id));
+  const targetWindowId = tab?.windowId ?? windowId;
+  const liveGroups = groups
+    .filter(g => !g.shared && normalIds.has(g.windowId))
+    .sort((a, b) => Number(b.windowId === targetWindowId) - Number(a.windowId === targetWindowId) || a.id - b.id)
+    .map(g => ({
+      id: g.id,
+      windowId: g.windowId,
+      title: g.title?.trim() || '未命名分组',
+      color: g.color || 'blue',
+      inWindow: g.windowId === targetWindowId,
+      current: tab?.groupId === g.id,
+    }));
+  const liveTitles = new Set(liveGroups.map(g => g.title));
+  const saved = Object.entries(groupColors || {})
+    .filter(([title]) => title && !liveTitles.has(title))
+    .map(([title, color]) => ({ title, color: Object.hasOwn(COLORS, color) ? color : 'blue', savedOnly: true }));
+  return {
+    groups: [...liveGroups, ...saved],
+    currentGroupId: tab && tab.groupId >= 0 ? tab.groupId : -1,
+    hasLiveTab: !!tab,
+  };
+}
+
+export function moveRowToGroup(choice, target, windowId) {
+  return serializeAction(async () => {
+    const url = webAddress(choice?.url);
+    const key = archiveKey(url);
+    if (!url || !key) throw Error('这个页面暂时无法归组。');
+    let tab = Number.isInteger(choice?.tabId) ? await chrome.tabs.get(choice.tabId).catch(() => null) : null;
+    if (tab && (tab.incognito || identity(tabAddress(tab)) !== identity(url))) tab = null;
+    const { homes, groupColors } = await chrome.storage.local.get({ homes: {}, groupColors: {} });
+    if (target?.ungroup) {
+      if (tab && tab.groupId >= 0) await chrome.tabs.ungroup(tab.id);
+      delete homes[key];
+      await chrome.storage.local.set({ homes });
+      refresh();
+      return { ungrouped: true };
+    }
+    if (!tab) {
+      const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+      const wins = windows.filter(w => !w.incognito);
+      const dest = wins.find(w => w.id === windowId) || wins.find(w => w.focused) || wins[0];
+      if (!dest) throw Error('请先打开普通 Chrome 窗口。');
+      tab = await chrome.tabs.create({ url, windowId: dest.id, active: false });
+    }
+    if (!canGroup(tab)) throw Error('固定标签页无法放入分组，请先取消固定。');
+    let groupTitle = '';
+    if (Number.isInteger(target?.groupId)) {
+      const live = await chrome.tabGroups.get(target.groupId).catch(() => null);
+      if (!live || live.shared) throw Error('目标分组已关闭，请重新选择。');
+      groupTitle = live.title?.trim() || '';
+      await chrome.tabs.group({ tabIds: [tab.id], groupId: live.id });
+    } else {
+      groupTitle = String(target?.title || '').trim();
+      if (!groupTitle || groupTitle.length > 48) throw Error('请输入简短的分组名称。');
+      const color = Object.hasOwn(COLORS, target?.color) ? target.color : (groupColors[groupTitle] || 'blue');
+      const gid = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } });
+      await chrome.tabGroups?.update?.(gid, { title: groupTitle, color })?.catch?.(() => {});
+      groupColors[groupTitle] = color;
+    }
+    if (groupTitle) {
+      homes[key] = [groupTitle];
+      await chrome.storage.local.set({ homes, groupColors });
+    }
+    refresh();
+    return { title: groupTitle || '分组' };
+  });
+}
+
+export function closeDuplicateTabs(windowId) {
+  return serializeAction(async () => {
+    await hydrateAccess();
+    const tabs = await liveTabs();
+    const buckets = new Map();
+    for (const tab of tabs) {
+      const key = identity(tabAddress(tab));
+      if (!key) continue;
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(tab);
+    }
+    const toClose = [];
+    const keepRank = t =>
+      (t.active && t.windowId === windowId ? 8 : 0) +
+      (t.active ? 4 : 0) +
+      (t.pinned ? 2 : 0) +
+      (t.audible ? 1 : 0);
+    for (const list of buckets.values()) {
+      if (list.length < 2) continue;
+      const sorted = [...list].sort((a, b) =>
+        keepRank(b) - keepRank(a) || observedOrder(a.id, b.id) || access(b) - access(a) || a.id - b.id);
+      for (const extra of sorted.slice(1)) {
+        if (!extra.pinned && !extra.active && !extra.audible) toClose.push(extra.id);
+      }
+    }
+    if (toClose.length) {
+      await Promise.all(toClose.map(id => chrome.tabs.remove(id)));
+      refresh();
+    }
+    return { closed: toClose.length };
+  });
 }

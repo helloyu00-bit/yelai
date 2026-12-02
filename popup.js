@@ -1,4 +1,4 @@
-import { openTabOrders, orderedOpenTabs, resultAddresses, visitLabel } from './result-labels.mjs';
+import { highlightSegments, openTabOrders, orderedOpenTabs, resultAddresses, visitLabel } from './result-labels.mjs';
 
 const $ = (id) => document.getElementById(id);
 const presentation = new URLSearchParams(location.search).get('mode');
@@ -25,7 +25,7 @@ if (embedded && paletteToken) {
     window.parent.postMessage({ type: 'yexu-palette-loaded' }, '*');
   });
 }
-const savedOrder = chrome.storage.local.get(['openTabOrder', 'paletteTheme']).catch(() => ({}));
+const savedOrder = chrome.storage.local.get(['openTabOrder', 'paletteTheme', 'triedPageSearch']).catch(() => ({}));
 let owner;
 if (centered) {
   const context = paletteToken && await chrome.runtime.sendMessage({ type: 'palette-context', paletteToken });
@@ -90,6 +90,7 @@ const results = $('results');
 const resultScroll = $('result-scroll');
 const scopes = ['all', 'groups', 'open'];
 const mac = navigator.platform.startsWith('Mac');
+$('rename-key').textContent = mac ? '⌘R' : 'F2';
 const closeShortcut = mac ? '⌘⌫' : 'Ctrl+Backspace';
 const restoreShortcut = mac ? '⌘⇧T' : 'Ctrl+Shift+T';
 const historyAccess = { permissions: ['history'] };
@@ -110,16 +111,19 @@ let choosing = false, composing = false;
 let closing = false, closedTimer;
 let compositionEscapeSeen = false;
 let refreshTimer;
+let confirmedGroupKey = '';
+let enteredSettingsFromSearch = false;
 
 function paint() {
   $('launcher').hidden = mode !== 'search';
   $('page-header').hidden = mode === 'search';
-  $('heading').textContent = mode === 'edit' ? (draft?.result ? '给选中页起名' : '给当前网页起名') : '页序设置';
+  $('heading').textContent = mode === 'edit' ? (draft?.result ? '给选中页起名' : '给当前网页起名') :
+    mode === 'window' ? '以后在哪里打开' : mode === 'group' ? '移入分组' : '页序设置';
   $('editor').hidden = mode !== 'edit';
   $('window-editor').hidden = mode !== 'window';
-  if (mode === 'window') $('heading').textContent = '以后在哪里打开';
+  $('group-editor').hidden = mode !== 'group';
   $('settings').hidden = mode !== 'settings';
-  $('back').hidden = mode === 'settings' && toolbar;
+  $('back').hidden = mode === 'settings' && toolbar && !enteredSettingsFromSearch && !model?.triedPageSearch;
   if (!model) return;
   if (mode === 'settings') {
     $('old-names').hidden = !model.aliasCount;
@@ -142,6 +146,12 @@ function paint() {
     $('site-rule').checked = !!name && site === name;
     $('remove-site').hidden = !site || site === name;
     $('remove-site').textContent = '解除此网站与「' + (site || '') + '」的关联';
+    const origin = current?.origin || '';
+    $('bypass-setting').hidden = !origin;
+    if (origin) {
+      $('site-bypass').checked = !!model.shortcutBypassSites?.[origin];
+      $('bypass-origin').textContent = '在 ' + origin + ' 将 ' + (localKey || (mac ? '⌘K' : 'Alt+K')) + ' 留给网页自身，仍可用全局快捷键唤出页序。';
+    }
   }
 }
 async function refresh() {
@@ -294,10 +304,17 @@ const settingsPort = toolbar && chrome.runtime.connect({ name: 'toolbar-settings
 if (settingsPort) settingsPort.onMessage.addListener(message => { if (message.close) window.close(); });
 let localKey = '';
 function tryPageSearch() {
-  if (presentation) { showSearch(); return; }
+  if (presentation || (toolbar && (enteredSettingsFromSearch || model?.triedPageSearch))) {
+    if (toolbar) document.documentElement.classList.add('toolbar-popup');
+    showSearch();
+    return;
+  }
   void call('try-search').catch(error => { if (!toolbar) tell(error.message); });
 }
-$('back').onclick = () => { if (mode === 'settings' && toolbar) tryPageSearch(); else showSearch(); };
+$('back').onclick = () => {
+  if (mode === 'settings' && toolbar && !enteredSettingsFromSearch && !model?.triedPageSearch) tryPageSearch();
+  else showSearch();
+};
 $('try-search').onclick = tryPageSearch;
 $('bind-search').onclick = () => $('shortcuts').click();
 document.addEventListener('keydown', event => {
@@ -334,6 +351,7 @@ function showSettings() {
   });
 }
 $('settings-button').onclick = () => {
+  enteredSettingsFromSearch = true;
   showSettings();
   $('back').focus();
 };
@@ -370,6 +388,20 @@ async function siteRule(enable) {
 }
 $('site-rule').onchange = (e) => void siteRule(e.currentTarget.checked);
 $('remove-site').onclick = () => void siteRule(false);
+$('site-bypass').onchange = async (e) => {
+  if (!current?.origin) return;
+  const input = e.currentTarget;
+  input.disabled = true;
+  try {
+    await call('shortcut-bypass', { origin: current.origin, bypass: input.checked });
+    await refresh();
+  } catch (error) {
+    tell(error.message);
+    await refresh();
+  } finally {
+    input.disabled = false;
+  }
+};
 chrome.runtime.onMessage.addListener((m, sender) => {
   if (sender.id !== chrome.runtime.id || m.type !== 'window-changed') return;
   if (mode === 'settings') void refresh();
@@ -391,10 +423,33 @@ function element(tag, className, text) {
   return node;
 }
 
+function fillHighlighted(node, text, queryText, prefix = '') {
+  const value = String(text || '');
+  const segments = queryText ? highlightSegments(value, queryText) : null;
+  if (!segments) {
+    node.textContent = prefix + value;
+    return;
+  }
+  node.replaceChildren();
+  if (prefix) node.append(prefix);
+  for (const seg of segments) {
+    if (seg.hit) {
+      const mark = document.createElement('mark');
+      mark.textContent = seg.text;
+      node.append(mark);
+    } else node.append(seg.text);
+  }
+}
+
+const iconCacheNodes = new Map();
 function loadPageIcon(wrapper, url) {
+  if (wrapper.dataset.iconLoaded === url) return;
   const icon = new Image(18, 18);
   icon.alt = '';
-  icon.onload = () => { if (wrapper.isConnected) wrapper.replaceChildren(icon); };
+  icon.onload = () => {
+    wrapper.dataset.iconLoaded = url;
+    wrapper.replaceChildren(icon);
+  };
   if (nativePanel) {
     nativeCall('icon', { url }).then(src => { if (src) icon.src = src; }).catch(() => {});
   } else {
@@ -418,6 +473,19 @@ const nearbyIcons = new IntersectionObserver(entries => {
 }, { root: resultScroll, rootMargin: '64px 0px' });
 
 function pageIcon(row, index) {
+  const kind = row.open ? '1' : row.source === '书签' ? '2' : '0';
+  const cacheKey = /^https?:\/\//i.test(row.url) ? row.key + '\0' + row.url + '\0' + kind : '';
+  const reusable = cacheKey && iconCacheNodes.get(cacheKey);
+  if (reusable && !reusable.isConnected) {
+    if (reusable.dataset.iconLoaded !== row.url) {
+      if (index < 8) loadPageIcon(reusable, row.url);
+      else {
+        deferredIconUrls.set(reusable, row.url);
+        nearbyIcons.observe(reusable);
+      }
+    }
+    return reusable;
+  }
   const wrapper = element('span', 'page-icon');
   wrapper.setAttribute('aria-hidden', 'true');
   const ns = 'http://www.w3.org/2000/svg';
@@ -431,6 +499,10 @@ function pageIcon(row, index) {
   svg.append(shape);
   wrapper.append(svg);
   if (/^https?:\/\//i.test(row.url)) {
+    if (cacheKey) {
+      if (iconCacheNodes.size >= 240) iconCacheNodes.delete(iconCacheNodes.keys().next().value);
+      iconCacheNodes.set(cacheKey, wrapper);
+    }
     // The default panel fits eight rows. Reveal those immediately, then follow scrolling.
     if (index < 8) loadPageIcon(wrapper, row.url);
     else {
@@ -470,24 +542,39 @@ const visibleTimes = new IntersectionObserver(entries => {
   }
 }, { root: resultScroll });
 
-function renderRow(row, index, address) {
+function renderRow(row, index, address, existingNode) {
   const openScope = filter === 'open';
-  const option = element('div', openScope ? 'result open-tab-row' : 'result');
-  if (row.recentlyClosed && !rows[index-1]?.recentlyClosed) option.classList.add('recent-start');
+  const qText = query.value.trim();
+  const option = existingNode || element('div', '');
+  option.className = (openScope ? 'result open-tab-row' : 'result') +
+    (row.recentlyClosed && !rows[index-1]?.recentlyClosed ? ' recent-start' : '');
   option.id = 'page-option-' + index;
   option.dataset.index = String(index);
+  option.dataset.rowKey = row.key;
   option.setAttribute('role', 'option');
   const label = element('div', 'result-label');
-  const title = element('div', 'result-title', row.title);
+  const title = element('div', 'result-title');
+  fillHighlighted(title, row.title, qText);
   title.title = row.title;
   const detail = element('div', 'result-detail');
   if (row.group && !scopedGroup) {
-    const group = element('span', 'group', row.group);
+    const group = element('span', 'group');
+    fillHighlighted(group, row.group, qText);
     group.style.setProperty('--dot', row.color || 'var(--dim)');
     detail.append(group);
   }
+  if (row.audible) detail.append(element('span', 'audible-badge', '正在播放'));
   if (row.windowName) detail.append(element('span', 'location', row.windowName + '窗口'));
-  if (row.matchedOriginal) detail.append(element('span', 'original-name', '原名 · ' + row.matchedOriginal));
+  if (row.matchedOriginal) {
+    const orig = element('span', 'original-name');
+    fillHighlighted(orig, row.matchedOriginal, qText, '原名 · ');
+    detail.append(orig);
+  }
+  if (row.matchedFolder) {
+    const folder = element('span', 'folder-hint');
+    fillHighlighted(folder, row.matchedFolder, qText, '文件夹 · ');
+    detail.append(folder);
+  }
   if (row.kind === 'downloads') detail.append(element('span', 'domain', 'Chrome 设置的下载位置'));
   if (address) detail.append(element('span', 'domain', address));
   const location = openScope ? row.tabLocation : row.otherWindow ? '其他窗口' : '';
@@ -517,9 +604,18 @@ function renderRow(row, index, address) {
   option.title = row.url || row.title;
   option.setAttribute('aria-posinset', String(index + 1));
   option.setAttribute('aria-setsize', String(totalRows));
-  const icon = row.kind === 'downloads' ? element('span', 'group-icon') : pageIcon(row, index);
-  if (row.kind === 'downloads') { icon.style.setProperty('--dot', 'var(--accent)'); icon.setAttribute('aria-hidden', 'true'); }
-  option.append(icon, label, trailing);
+  const oldIcon = existingNode?.querySelector('.page-icon');
+  let icon;
+  if (row.kind === 'downloads') {
+    icon = element('span', 'group-icon');
+    icon.style.setProperty('--dot', 'var(--accent)');
+    icon.setAttribute('aria-hidden', 'true');
+  } else if (oldIcon && oldIcon.dataset.iconLoaded === row.url) {
+    icon = oldIcon;
+  } else {
+    oldIcon?.remove();
+    icon = pageIcon(row, index);
+  }
   const tools = element('div', 'row-tools');
   if (nameable(row)) {
     const more = element('button', 'row-more', '⋯');
@@ -541,7 +637,7 @@ function renderRow(row, index, address) {
     close.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>';
     tools.append(close);
   }
-  if (tools.childElementCount) option.append(tools);
+  option.replaceChildren(icon, label, trailing, ...(tools.childElementCount ? [tools] : []));
   return option;
 }
 
@@ -711,31 +807,60 @@ function paintResultActions() {
   const row = renderedQuery === searchKey() ? rows[selection] : undefined;
   $('copy-hint').hidden = listingGroups() || !row?.url;
   const group = actionGroup();
+  if (confirmedGroupKey && confirmedGroupKey !== group?.key) confirmedGroupKey = '';
   const enters = listingGroups() || hasDetails(row);
   $('action-hint-key').textContent = enters ? '→' : '↵';
   const pageAction = filter === 'open' || row?.open ? '切换' : '打开';
   $('action-hint-label').textContent = enters ? '进入' : (scopedGroup || filter === 'open') ? pageAction : '确认';
   $('open-group').hidden = !group;
   if (!group) return;
+  const confirming = confirmedGroupKey === group.key;
   const label = group.live ? '切到分组' :
+    confirming ? '确认打开 ' + (group.pendingCount || group.total) + ' 页' :
     Number.isInteger(group.total) && group.total > 0 ? '打开组内 ' + group.total + ' 页' : '打开组内页面';
   $('group-action-label').textContent = label;
+  $('open-group').dataset.confirm = String(confirming);
   $('open-group').disabled = !group.live && group.total === 0;
   $('open-group').title = group.live ? '切换到「' + group.name + '」' : '只打开还没开的成员，原存档保留';
 }
 async function openGroup(group) {
   if (!group || choosing || (!group.live && group.total === 0)) return;
+  const confirmed = confirmedGroupKey === group.key;
   choosing = true;
   try {
-    await call('open-group', { groupKey: group.key });
+    const reply = await call('open-group', { groupKey: group.key, confirmed });
+    if (reply?.confirmRequired) {
+      choosing = false;
+      confirmedGroupKey = group.key;
+      group.pendingCount = reply.count;
+      paintResultActions();
+      tell('将新打开 ' + reply.count + ' 张网页，再按一次确认打开。');
+      return;
+    }
+    confirmedGroupKey = '';
     closeSearch();
   } catch (error) {
     choosing = false;
+    confirmedGroupKey = '';
     tell(error.message);
     startSearch();
   }
 }
 $('open-group').onclick = () => void openGroup(actionGroup());
+$('dedupe-tabs').onclick = async () => {
+  if (choosing || closing) return;
+  closing = true;
+  try {
+    const res = await call('close-duplicate-tabs');
+    startSearch(true);
+    tell(res?.closed ? '已关闭 ' + res.closed + ' 张重复标签页' : '没有可关闭的重复标签页');
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    closing = false;
+    query.focus({ preventScroll: true });
+  }
+};
 
 function detailButton(label) {
   const button = element('button', 'detail-button');
@@ -748,10 +873,12 @@ function detailButton(label) {
   return button;
 }
 
-function renderGroup(group, index) {
-  const option = element('div', 'result group-row');
+function renderGroup(group, index, existingNode) {
+  const option = existingNode || element('div', '');
+  option.className = 'result group-row';
   option.id = 'page-option-' + index;
   option.dataset.index = String(index);
+  option.dataset.rowKey = 'group:' + group.key;
   option.setAttribute('role', 'option');
   const icon = element('span', 'group-icon');
   icon.style.setProperty('--dot', group.color || 'var(--dim)');
@@ -765,18 +892,26 @@ function renderGroup(group, index) {
   if (group.live || group.openCount > 0) counts.push(group.openCount + ' 页已打开');
   if (group.context) counts.push(group.context);
   detail.append(element('span', 'group-context', counts.join(' · ')));
-  label.append(element('div', 'result-title', group.name), detail);
+  const titleNode = element('div', 'result-title');
+  fillHighlighted(titleNode, group.name, query.value.trim());
+  label.append(titleNode, detail);
   const tools = element('div', 'row-tools');
   tools.append(detailButton('查看「' + group.name + '」内的页面'));
-  option.append(icon, label, tools);
+  option.replaceChildren(icon, label, tools);
   return option;
 }
 
-function renderRange(start, end) {
+function renderRange(start, end, reusableByKey) {
   const list = document.createDocumentFragment();
   for (let index = start; index < end; index++) {
     const row = rows[index];
-    list.append(listingGroups() || row.kind === 'group' ? renderGroup(row, index) : renderRow(row, index, row.displayAddress ?? addresses.get(row.key)));
+    const isGroup = listingGroups() || row.kind === 'group';
+    const rKey = isGroup ? 'group:' + row.key : row.key;
+    const reused = reusableByKey?.get(rKey);
+    if (reused) reusableByKey.delete(rKey);
+    list.append(isGroup
+      ? renderGroup(row, index, reused)
+      : renderRow(row, index, row.displayAddress ?? addresses.get(row.key), reused));
   }
   return list;
 }
@@ -831,12 +966,31 @@ function paintResults(response, key, resetPosition = false, stage = '') {
   const count = listingGroups() ? rows.length : Math.min(rows.length, Math.max(batchSize, retained, next + 1));
   nearbyIcons.disconnect();
   visibleTimes.disconnect();
-  results.replaceChildren(renderRange(0, count));
+  const reusableByKey = new Map();
+  for (const child of results.children) {
+    if (child.dataset.rowKey && !reusableByKey.has(child.dataset.rowKey))
+      reusableByKey.set(child.dataset.rowKey, child);
+  }
+  results.replaceChildren(renderRange(0, count, reusableByKey));
   if (listingGroups()) $('list-title').textContent = '分组';
   else if (filter === 'open') $('list-title').textContent = copyOwner ? '同一页面的标签' : '已打开';
   else if (scopedGroup) $('list-title').textContent = '组内页面';
   else $('list-title').textContent = query.value.trim() ? '搜索结果' : '最近使用';
   $('result-count').textContent = filter === 'open' ? rows.length + ' 张' : totalRows ? totalRows + ' 项' : '';
+  if (filter === 'open' && !copyOwner && !query.value.trim()) {
+    const urlCounts = new Map();
+    let closableDupes = 0;
+    for (const r of rows) {
+      const k = r.url || r.key;
+      const prev = urlCounts.get(k) || 0;
+      urlCounts.set(k, prev + 1);
+      if (prev >= 1 && !r.pinned && !r.current && !r.audible) closableDupes++;
+    }
+    $('dedupe-tabs').hidden = closableDupes < 1;
+    if (closableDupes > 0) $('dedupe-tabs').textContent = '关闭重复 ' + closableDupes + ' 张';
+  } else {
+    $('dedupe-tabs').hidden = true;
+  }
   $('visit-heading').hidden = filter === 'open' || listingGroups() || !rows.length;
   $('empty').hidden = rows.length > 0;
   if (listingGroups()) $('empty-title').textContent = query.value.trim() ? '没有找到匹配的分组' : '暂无分组';
@@ -880,9 +1034,7 @@ function startSearch(force = false) {
     request = call('search-first', { query: text, paged: true }).then(async first => {
       if (ticket !== searchRevision || searchKey() !== key) return;
       await paintPageReply(first, key, ticket, first.more ? 'partial' : '');
-      if (!first.more) return;
-      await new Promise(resolve => setTimeout(resolve, 45));
-      if (ticket !== searchRevision || searchKey() !== key) return;
+      if (!first.more || ticket !== searchRevision || searchKey() !== key) return;
       const combined = await call('search-pages', { query: text, paged: true });
       await paintPageReply(combined, key, ticket, 'complete');
     });
@@ -978,6 +1130,77 @@ function showRowMenu(index) {
   $('name-result').focus({ preventScroll: true });
 }
 $('name-result').onclick = () => { const row = menuRow; hideRowMenu(); if (row) void editName(row); };
+let groupDraft;
+$('group-result').onclick = async () => {
+  const row = menuRow;
+  hideRowMenu();
+  if (!row) return;
+  if (rows[selection]) editReturn = { query: query.value, selectionKey: rows[selection].key, index: selection, scrollTop: resultScroll.scrollTop, afterEdit: true };
+  mode = 'group';
+  groupDraft = { row, choices: [] };
+  paint();
+  $('group-page').textContent = row.title;
+  $('group-target').replaceChildren();
+  $('new-group-name').value = '';
+  $('new-group-label').hidden = $('new-group-name').hidden = true;
+  $('ungroup-page').hidden = true;
+  $('save-group').disabled = true;
+  try {
+    const { groups, currentGroupId } = await call('group-choices', {
+      row: { url: row.url, tabId: row.tabId, windowId: row.windowId },
+    });
+    if (mode !== 'group' || groupDraft.row !== row) return;
+    groupDraft.choices = groups;
+    const opts = groups.map((g, idx) => ({
+      value: String(idx),
+      label: g.title + (g.current ? '（当前分组）' : g.savedOnly ? '（新建并归入）' : !g.inWindow ? '（其他窗口）' : ''),
+    }));
+    opts.push({ value: 'new', label: '新建分组…' });
+    setOptions($('group-target'), opts);
+    const currentIdx = groups.findIndex(g => g.current || (row.group && g.title === row.group));
+    $('group-target').value = currentIdx >= 0 ? String(currentIdx) : (groups.length ? '0' : 'new');
+    $('ungroup-page').hidden = !(currentGroupId >= 0 || row.group);
+    $('save-group').disabled = false;
+    $('group-target').onchange();
+    ($('new-group-name').hidden ? $('group-target') : $('new-group-name')).focus();
+  } catch (error) {
+    tell(error.message);
+  }
+};
+$('group-target').onchange = () => {
+  const isNew = $('group-target').value === 'new';
+  $('new-group-name').required = isNew;
+  $('new-group-label').hidden = $('new-group-name').hidden = !isNew;
+};
+async function saveGroupMove(ungroup) {
+  const activeDraft = groupDraft;
+  if (!activeDraft) return;
+  $('save-group').disabled = $('ungroup-page').disabled = true;
+  try {
+    let target;
+    if (ungroup) target = { ungroup: true };
+    else if ($('group-target').value === 'new') target = { title: $('new-group-name').value };
+    else {
+      const picked = activeDraft.choices[Number($('group-target').value)];
+      target = picked?.savedOnly ? { title: picked.title, color: picked.color } : { groupId: picked?.id, title: picked?.title };
+    }
+    const res = await call('move-to-group', {
+      choice: { url: activeDraft.row.url, tabId: activeDraft.row.tabId, windowId: activeDraft.row.windowId },
+      target,
+    });
+    if (mode === 'group' && activeDraft === groupDraft) {
+      pendingQuery = undefined;
+      showSearch();
+      tell(ungroup ? '已移出分组' : '已移入「' + (res?.title || '分组') + '」');
+    }
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    $('save-group').disabled = $('ungroup-page').disabled = false;
+  }
+}
+$('group-editor').onsubmit = event => { event.preventDefault(); void saveGroupMove(false); };
+$('ungroup-page').onclick = () => void saveGroupMove(true);
 let windowDraft;
 $('window-result').onclick = async () => {
   const row = menuRow;
@@ -1130,6 +1353,17 @@ query.addEventListener('copy', event => {
   event.preventDefault();
   tell('已复制网址');
 });
+document.addEventListener('keydown', event => {
+  const rename = mac ? event.metaKey && !event.ctrlKey && event.code === 'KeyR'
+    : !event.metaKey && !event.ctrlKey && event.key === 'F2';
+  if (!rename || event.altKey || event.shiftKey || mode !== 'search') return;
+  event.preventDefault();
+  if (event.repeat || composing || event.isComposing || renderedQuery !== searchKey()) return;
+  const row = menuRow || rows[selection];
+  if (!nameable(row)) return;
+  hideRowMenu();
+  void editName(row);
+}, true);
 query.addEventListener('keydown', async (event) => {
   if (event.code === 'KeyC' && (mac ? event.metaKey : event.ctrlKey) && !event.altKey && !event.shiftKey) return;
   if (['Meta', 'Shift', 'Control', 'Alt'].includes(event.key)) return;
@@ -1141,9 +1375,6 @@ query.addEventListener('keydown', async (event) => {
     event.preventDefault();
     if (!event.repeat) showSortMenu();
     return;
-  }
-  if (event.key === 'F2' && !event.repeat && nameable(rows[selection]) && renderedQuery === searchKey()) {
-    event.preventDefault(); void editName(rows[selection]); return;
   }
   if (event.key === 'F10' && event.shiftKey && renderedQuery === searchKey() && nameable(rows[selection])) {
     event.preventDefault(); showRowMenu(selection); return;
@@ -1219,8 +1450,10 @@ document.addEventListener('keydown', (event) => {
   composing = false;
   compositionEscapeSeen = false;
   event.preventDefault();
-  if (mode === 'settings' && !presentation) window.close();
-  else if (mode !== 'search') showSearch();
+  if (mode === 'settings' && !presentation) {
+    if (enteredSettingsFromSearch) showSearch();
+    else window.close();
+  } else if (mode !== 'search') showSearch();
   else if ((scopedGroup || copyOwner) && !query.value) backToList();
   else if (scopedGroup || copyOwner) {
     query.value = '';
@@ -1295,8 +1528,13 @@ if (resumed) query.value = resumed.query;
 paintOrder();
 paintScope();
 if (!presentation) {
-  document.title = '页序设置';
-  showSettings();
+  if ((await savedOrder).triedPageSearch) {
+    document.documentElement.classList.add('toolbar-popup');
+    void refresh();
+  } else {
+    document.title = '页序设置';
+    showSettings();
+  }
 }
 document.body.hidden = false;
 if (embedded) {

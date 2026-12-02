@@ -25,7 +25,7 @@ export function setupOmnibox(searchPages, openSearchPage) {
     const ticket = ++revision;
     const update = async () => {
       const id = await windowId();
-      const rows = await searchPages(query, id, 6);
+      const rows = await searchPages(query, id, 6, { fastArchive: true });
       if (revision !== ticket) return;
       displayed = { query, rows, id };
       const addresses = resultAddresses(rows);
@@ -49,7 +49,7 @@ export function setupOmnibox(searchPages, openSearchPage) {
       const id = await windowId();
       const list = snapshot?.id === id ? snapshot : undefined;
       let selected = input === list?.query ? list.rows[0] : list?.rows.find(row => row.url === input);
-      if (!selected) [selected] = await searchPages(input, id, 1);
+      if (!selected) [selected] = await searchPages(input, id, 1, { fastArchive: true });
       if (selected) await openSearchPage(selected, id, { active: disposition !== 'newBackgroundTab' });
     };
     void select().catch(error => console.warn('页序地址栏', error.message));

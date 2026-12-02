@@ -30,37 +30,144 @@ func writeMessage(_ message: Message) throws {
   try FileHandle.standardOutput.write(contentsOf: packet)
 }
 
-func readArchive(resources: URL, extensionID: String, token: String, groupID: String? = nil) -> Message {
-  let unavailable = ["status": "unavailable"]
-  guard UUID(uuidString: token) != nil else { return unavailable }
-  do {
-    let config = (try? Data(contentsOf: resources.appendingPathComponent("config.json")))
-      .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }
-    let node = config?["node"] ?? resources.deletingLastPathComponent().appendingPathComponent("Helpers/node").path
-    let root = ProcessInfo.processInfo.environment["YEXU_CHROME_ROOT"] ?? config?["root"] ??
-      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Google/Chrome").path
+final class ArchiveDaemon {
+  private var process: Process?
+  private var stdinPipe: Pipe?
+  private var stdoutPipe: Pipe?
+  private var buffer = Data()
+  private var nextReqID = 0
+  private var launchKey: String?
 
+  func stop() {
+    try? stdinPipe?.fileHandleForWriting.close()
+    try? stdoutPipe?.fileHandleForReading.close()
+    if let proc = process, proc.isRunning {
+      proc.terminate()
+    }
+    process?.waitUntilExit()
+    process = nil
+    stdinPipe = nil
+    stdoutPipe = nil
+    buffer.removeAll(keepingCapacity: false)
+    launchKey = nil
+  }
+
+  private func startIfNeeded(node: String, script: String, root: String, extensionID: String) throws {
+    let key = "\(node)\0\(script)\0\(root)\0\(extensionID)"
+    if let proc = process, proc.isRunning, launchKey == key {
+      return
+    }
+    stop()
     let child = Process()
     child.executableURL = URL(fileURLWithPath: node)
     // Profile reads use Node for filesystem and LevelDB access. They do not require executable JIT memory.
-    let arguments = ["--jitless", resources.appendingPathComponent("archive.cjs").path, root, extensionID, token]
-    child.arguments = arguments + (groupID.map { [$0] } ?? [])
+    child.arguments = ["--jitless", script, "--daemon", root, extensionID]
+    let input = Pipe()
     let output = Pipe()
-    child.standardInput = FileHandle.nullDevice
+    child.standardInput = input
     child.standardOutput = output
     child.standardError = FileHandle.nullDevice
-    try child.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    child.waitUntilExit()
-
-    // Keep the reply within Chrome's 1 MiB native-host message limit.
-    guard child.terminationStatus == 0, (groupID == "search-index" || data.count < 950_000),
-      let archive = try JSONSerialization.jsonObject(with: data) as? Message
-    else { return unavailable }
-    return archive
-  } catch {
-    return unavailable
+    do {
+      try child.run()
+    } catch {
+      try? input.fileHandleForWriting.close()
+      try? input.fileHandleForReading.close()
+      try? output.fileHandleForWriting.close()
+      try? output.fileHandleForReading.close()
+      throw error
+    }
+    process = child
+    stdinPipe = input
+    stdoutPipe = output
+    buffer.removeAll(keepingCapacity: false)
+    launchKey = key
   }
+
+  private func readLine(from handle: FileHandle) -> Data? {
+    let newline = UInt8(ascii: "\n")
+    let fd = handle.fileDescriptor
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+      if let idx = buffer.firstIndex(of: newline) {
+        let line = Data(buffer[buffer.startIndex..<idx])
+        let nextStart = buffer.index(after: idx)
+        buffer = Data(buffer[nextStart...])
+        return line
+      }
+      if buffer.count > 64 * 1024 * 1024 { return nil }
+      let n = chunk.withUnsafeMutableBytes { ptr -> Int in
+        guard let base = ptr.baseAddress else { return -1 }
+        return Darwin.read(fd, base, ptr.count)
+      }
+      if n < 0 {
+        if errno == EINTR { continue }
+        return nil
+      }
+      if n == 0 { return nil }
+      buffer.append(contentsOf: chunk[0..<n])
+    }
+  }
+
+  func request(
+    node: String, script: String, root: String, extensionID: String, token: String, groupID: String?
+  ) -> Message? {
+    for attempt in 0..<2 {
+      do {
+        try startIfNeeded(node: node, script: script, root: root, extensionID: extensionID)
+        guard let stdinHandle = stdinPipe?.fileHandleForWriting,
+          let stdoutHandle = stdoutPipe?.fileHandleForReading
+        else { throw CocoaError(.fileWriteUnknown) }
+
+        nextReqID += 1
+        let reqID = nextReqID
+        var reqObj: Message = ["reqId": reqID, "token": token, "request": NSNull()]
+        if let groupID = groupID {
+          reqObj["request"] = groupID
+        }
+        var reqData = try JSONSerialization.data(withJSONObject: reqObj)
+        reqData.append(UInt8(ascii: "\n"))
+        try stdinHandle.write(contentsOf: reqData)
+
+        guard let line = readLine(from: stdoutHandle),
+          let envelope = (try? JSONSerialization.jsonObject(with: line)) as? Message,
+          (envelope["reqId"] as? NSNumber)?.intValue == reqID,
+          let payload = envelope["payload"] as? Message
+        else {
+          throw CocoaError(.fileReadCorruptFile)
+        }
+        return payload
+      } catch {
+        stop()
+        if attempt == 1 { return nil }
+      }
+    }
+    return nil
+  }
+}
+
+let archiveDaemon = ArchiveDaemon()
+
+func readArchive(resources: URL, extensionID: String, token: String, groupID: String? = nil) -> Message {
+  let unavailable: Message = ["status": "unavailable"]
+  guard UUID(uuidString: token) != nil else { return unavailable }
+  let config = (try? Data(contentsOf: resources.appendingPathComponent("config.json")))
+    .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }
+  let node = config?["node"] ?? resources.deletingLastPathComponent().appendingPathComponent("Helpers/node").path
+  let root = ProcessInfo.processInfo.environment["YEXU_CHROME_ROOT"] ?? config?["root"] ??
+    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Google/Chrome").path
+  let script = resources.appendingPathComponent("archive.cjs").path
+
+  guard let archive = archiveDaemon.request(
+    node: node, script: script, root: root, extensionID: extensionID, token: token, groupID: groupID
+  ) else { return unavailable }
+
+  // Keep the reply within Chrome's 1 MiB native-host message limit.
+  if groupID != "search-index" {
+    guard let data = try? JSONSerialization.data(withJSONObject: archive),
+      data.count < 950_000
+    else { return unavailable }
+  }
+  return archive
 }
 
 // The signed installer uses an atomic, same-volume exchange when updating a loaded folder.
@@ -78,6 +185,7 @@ let resources = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathC
   .deletingLastPathComponent().appendingPathComponent("Resources")
 signal(SIGPIPE, SIG_IGN)
 do {
+  defer { archiveDaemon.stop() }
   try writeMessage(["op": "ready", "memberLookup": true, "searchIndex": true])
   while let request = readMessage() {
     guard let token = request["token"] as? String else { continue }
@@ -115,5 +223,6 @@ do {
     }
   }
 } catch {
+  archiveDaemon.stop()
   exit(1)
 }

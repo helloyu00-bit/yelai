@@ -81,6 +81,26 @@ async function untouched(tab) {
   if (!proof || proof.used || tab.audible || (tab.highlighted && !tab.active)) return false;
   if (tab.discarded) return true;
   try {
+    if (typeof chrome.scripting?.executeScript === 'function') {
+      const frames = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: () => {
+          const top = window === window.top;
+          const closed =
+            typeof globalThis.__yexuRestoreClosed === 'function'
+              ? globalThis.__yexuRestoreClosed()
+              : top;
+          return {
+            top,
+            untouched: !closed && (!top || document.activeElement?.tagName !== 'IFRAME'),
+            url: top ? location.href : '',
+          };
+        },
+      });
+      const top = frames?.find((f) => f?.result?.top)?.result;
+      if (!top?.untouched || archiveKey(top.url) !== archiveKey(tab.url)) return false;
+      return frames.every((f) => f?.result?.untouched !== false) && !proof.used;
+    }
     const answer = await chrome.tabs.sendMessage(
       tab.id,
       { type: 'restored-copy-status' },

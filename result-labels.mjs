@@ -83,3 +83,62 @@ export function resultAddresses(items, sample = items) {
   }
   return addresses;
 }
+
+// Highlight matched literal substrings, Chinese ideograph skips, or CamelCase/word initials.
+export function highlightSegments(text, rawQuery) {
+  const source = String(text || '');
+  const query = String(rawQuery || '').normalize('NFKC').trim();
+  if (!source || !query || source.length > 512) return null;
+  const hit = new Uint8Array(source.length);
+  const lower = source.toLocaleLowerCase();
+  let matched = false;
+  for (const rawTerm of query.split(/\s+/)) {
+    if (!rawTerm) continue;
+    const term = rawTerm.toLocaleLowerCase();
+    let from = 0, foundLiteral = false;
+    while (from < lower.length) {
+      const idx = lower.indexOf(term, from);
+      if (idx < 0 || idx + term.length > source.length) break;
+      for (let i = idx; i < idx + term.length; i++) hit[i] = 1;
+      matched = foundLiteral = true;
+      from = idx + Math.max(1, term.length);
+    }
+    if (foundLiteral) continue;
+    if (/^[\p{Script=Han}]{2,16}$/u.test(term)) {
+      let pos = lower.indexOf(term[0]);
+      if (pos >= 0) {
+        const indices = [pos];
+        for (let i = 1; i < term.length; i++) {
+          pos = lower.indexOf(term[i], pos + 1);
+          if (pos < 0 || pos - indices[0] - i > 3) { indices.length = 0; break; }
+          indices.push(pos);
+        }
+        if (indices.length === term.length) {
+          for (const idx of indices) hit[idx] = 1;
+          matched = true;
+        }
+      }
+    } else if (/^[a-z][a-z0-9]{1,31}$/.test(term)) {
+      const wordStarts = [];
+      for (const m of source.matchAll(/[A-Z]+(?=[A-Z][a-z]|[^A-Za-z0-9]|$)|[A-Z]?[a-z]+|[0-9]+/g))
+        wordStarts.push({ index: m.index, ch: m[0][0].toLowerCase() });
+      const initials = wordStarts.map(w => w.ch).join('');
+      const start = initials.indexOf(term);
+      if (start >= 0) {
+        for (let i = start; i < start + term.length; i++) hit[wordStarts[i].index] = 1;
+        matched = true;
+      }
+    }
+  }
+  if (!matched) return null;
+  const segments = [];
+  let start = 0;
+  while (start < source.length) {
+    const active = hit[start] === 1;
+    let end = start + 1;
+    while (end < source.length && (hit[end] === 1) === active) end++;
+    segments.push({ text: source.slice(start, end), hit: active });
+    start = end;
+  }
+  return segments;
+}

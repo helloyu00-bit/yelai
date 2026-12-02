@@ -4,6 +4,7 @@
   if (globalThis.yexuRestoreGuard) return;
   globalThis.yexuRestoreGuard = true;
   let closed = false;
+  globalThis.__yexuRestoreClosed = () => closed;
   const events = [
     'pointerdown',
     'keydown',
@@ -19,13 +20,11 @@
     for (const type of events) window.removeEventListener(type, onUse, true);
   }
   const expiry = setTimeout(stopWatching, 16000);
+  expiry?.unref?.();
   function onUse(e) {
     if (!e.isTrusted || closed) return;
     clearTimeout(expiry);
     stopWatching();
-    try {
-      chrome.runtime.sendMessage({ type: 'restore-interaction' }).catch(() => {});
-    } catch {}
   }
   for (const type of events) window.addEventListener(type, onUse, { capture: true, passive: true });
   if (window === window.top)

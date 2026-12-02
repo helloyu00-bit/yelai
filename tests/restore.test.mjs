@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import {
   rememberStandalone,
   sawTab,
@@ -87,6 +89,130 @@ test('a temporary archive miss preserves proof, while leaving the document or op
     assert.equal(await attempt(() => rememberStandalone(original, saved, true)), 'represented');
     assert.deepEqual(removed, []);
     assert.equal(await attempt(() => rememberStandalone(original, null)), 'reused');
+    assert.deepEqual(removed, [copy.id]);
+  } finally {
+    Date.now = realNow;
+    if (previousChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = previousChrome;
+    forgetGroup(group.id);
+    forgetTab(copy.id);
+    forgetTab(original.id);
+  }
+});
+
+test('restore-guard stays silent on user input and executeScript checks every frame on demand', async () => {
+  const guardCode = readFileSync(new URL('../restore-guard.js', import.meta.url), 'utf8');
+  const previousChrome = globalThis.chrome,
+    realNow = Date.now;
+  const url = 'https://example.test/doc/frames';
+  const original = { id: 201, windowId: 11, groupId: -1, index: 0, url };
+  const group = { id: 41, windowId: 11 };
+  const copy = { id: 202, windowId: 11, groupId: 41, index: 1, url };
+  const saved = { id: 'frame-archive', count: 1 };
+  let sentMessages = 0;
+
+  const makeFrame = ({ href = url, isTop = true, withGuard = true } = {}) => {
+    const listeners = new Map();
+    let expiryFn = null;
+    const win = {
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      removeEventListener(type, fn) {
+        if (listeners.get(type) === fn) listeners.delete(type);
+      },
+    };
+    win.top = isTop ? win : {};
+    const ctx = vm.createContext({
+      window: win,
+      document: { activeElement: { tagName: 'DIV' } },
+      location: { href },
+      setTimeout(fn) {
+        expiryFn = fn;
+        return 1;
+      },
+      clearTimeout() {
+        expiryFn = null;
+      },
+      chrome: {
+        runtime: {
+          id: 'ext',
+          sendMessage: async () => {
+            sentMessages++;
+          },
+          onMessage: { addListener() {} },
+        },
+      },
+    });
+    if (withGuard) vm.runInContext(guardCode, ctx);
+    return {
+      ctx,
+      listeners,
+      expire: () => expiryFn?.(),
+      evalFunc: (func) => ({ result: vm.runInContext(`(${func})()`, ctx) }),
+    };
+  };
+
+  try {
+    for (const eventType of ['pointerdown', 'wheel']) {
+      const frame = makeFrame();
+      assert.equal(frame.ctx.__yexuRestoreClosed(), false);
+      frame.listeners.get(eventType)({ isTrusted: false });
+      assert.equal(frame.ctx.__yexuRestoreClosed(), false);
+      frame.listeners.get(eventType)({ isTrusted: true });
+      assert.equal(frame.ctx.__yexuRestoreClosed(), true);
+      assert.equal(frame.listeners.size, 0);
+    }
+    const expiring = makeFrame();
+    assert.equal(expiring.ctx.__yexuRestoreClosed(), false);
+    expiring.expire();
+    assert.equal(expiring.ctx.__yexuRestoreClosed(), true);
+    assert.equal(sentMessages, 0);
+
+    let time = 2000;
+    const removed = [];
+    Date.now = () => time++;
+    let frames = [
+      makeFrame({ href: url, isTop: true }),
+      makeFrame({ href: 'https://embed.test/frame', isTop: false }),
+      makeFrame({ href: 'about:blank', isTop: false, withGuard: false }),
+    ];
+    frames[1].listeners.get('wheel')({ isTrusted: true });
+    assert.equal(sentMessages, 0);
+
+    globalThis.chrome = {
+      scripting: {
+        executeScript: async ({ func }) => frames.map((f) => f.evalFunc(func)),
+      },
+      tabs: {
+        get: async (id) => (id === original.id ? original : copy),
+        group: async () => {
+          original.groupId = group.id;
+        },
+        remove: async (id) => {
+          removed.push(id);
+        },
+      },
+    };
+
+    rememberStandalone(original, saved);
+    sawGroup(group);
+    sawTab(copy);
+    assert.equal(await reuseRestoredMember(original, group, saved, [copy]), 'represented');
+    assert.deepEqual(removed, []);
+    assert.equal(original.groupId, -1);
+
+    forgetGroup(group.id);
+    forgetTab(copy.id);
+    frames = [
+      makeFrame({ href: url, isTop: true }),
+      makeFrame({ href: 'https://embed.test/frame', isTop: false }),
+      makeFrame({ href: 'about:blank', isTop: false, withGuard: false }),
+    ];
+    rememberStandalone(original, saved);
+    sawGroup(group);
+    sawTab(copy);
+    assert.equal(await reuseRestoredMember(original, group, saved, [copy]), 'reused');
     assert.deepEqual(removed, [copy.id]);
   } finally {
     Date.now = realNow;

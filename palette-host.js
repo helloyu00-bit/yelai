@@ -219,6 +219,25 @@
       respond({ focused: true });
       return;
     }
+    if (message?.type === 'forward-find-shortcut') {
+      if (visible) {
+        visible.close(true);
+        respond({ dismissed: true });
+        return;
+      }
+      const target = focusedElement() || document.body || document.documentElement;
+      if (target) {
+        const init = {
+          key: 'k', code: 'KeyK', keyCode: 75, which: 75,
+          metaKey: !!message.mac, ctrlKey: !message.mac,
+          bubbles: true, cancelable: true, composed: true,
+        };
+        const down = new KeyboardEvent('keydown', init);
+        if (target.dispatchEvent(down)) target.dispatchEvent(new KeyboardEvent('keyup', init));
+      }
+      respond({ forwarded: true });
+      return;
+    }
     if (message?.type === 'dismiss-palette') {
       const dismissed = !!visible && (!message.token || message.token === visible.token);
       if (dismissed) visible.close(true);

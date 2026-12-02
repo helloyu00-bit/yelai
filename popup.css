@@ -624,7 +624,34 @@ kbd {
 .download-access { width: auto; padding: 16px 20px; }
 .download-access p { color: var(--dim); }
 
-#window-editor { padding: 16px 18px; overflow: auto; }
-#window-editor label { display: block; margin: 10px 0 4px; font-weight: 600; }
-#window-editor input, #window-editor select { width: 100%; padding: 8px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
-#window-editor [hidden] { display: none; }
+#window-editor, #group-editor { padding: 16px 18px; overflow: auto; }
+#window-editor label, #group-editor label { display: block; margin: 10px 0 4px; font-weight: 600; }
+#window-editor input, #window-editor select, #group-editor input, #group-editor select { width: 100%; padding: 8px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+#window-editor [hidden], #group-editor [hidden] { display: none; }
+
+.centered #group-editor, .centered #window-editor { overflow: auto; }
+.toolbar-popup body { width: 580px; }
+.result-title mark, .result-detail mark {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.audible-badge {
+  color: var(--accent);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.folder-hint {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+#dedupe-tabs {
+  padding: 1px 6px;
+  font-size: 11px;
+  color: var(--accent);
+}
+#open-group[data-confirm="true"] {
+  color: var(--accent);
+  font-weight: 600;
+}

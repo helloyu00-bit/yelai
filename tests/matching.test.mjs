@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchFields, searchTerms } from '../matching.mjs';
+import { ensurePinyin, matchFields, searchTerms } from '../matching.mjs';
+
+test('literal and Chinese ideograph skip matching work without loading pinyin-pro', async () => {
+  const cold = await import('../matching.mjs?cold');
+  await cold.ensurePinyin(cold.searchTerms('工厂'));
+  await cold.ensurePinyin(cold.searchTerms('数工'));
+  assert.equal(cold.matchFields([['数据工厂', 5]], cold.searchTerms('工厂'))?.tier, 0);
+  assert.equal(cold.matchFields([['数据工厂', 5]], cold.searchTerms('数工'))?.tier, 2);
+  assert.equal(cold.matchFields([['数据工厂', 5]], cold.searchTerms('sjgc')), null);
+});
+
+assert.equal(matchFields([['数据工厂', 5]], searchTerms('工厂'))?.tier, 0);
+assert.equal(matchFields([['数据工厂', 5]], searchTerms('数工'))?.tier, 2);
+await ensurePinyin();
 
 test('search ranks literal, contiguous readings and compact skips in that order', () => {
   const tier = (text, query, weight = 5) => matchFields([[text, weight]], searchTerms(query))?.tier;
@@ -28,4 +41,25 @@ test('a query can mix initials, partial syllables and full pinyin in the same na
     assert.equal(rank(query), undefined, query);
   assert.equal(matchFields([['hxingjl', 5]], searchTerms('hxingjl')).tier, 0);
   assert.equal(matchFields([['https://example.test/户型聚类', 5]], searchTerms('hxingjl')), null);
+});
+
+test('CamelCase, PascalCase and raw-cased tuples preserve word boundaries', () => {
+  const tier = (text, query) => matchFields([[text, 5]], searchTerms(query))?.tier;
+  assert.equal(tier('DataWorks 看板', 'dataw'), 0);
+  assert.equal(tier('DataWorks', 'dataworks'), 0);
+  for (const [label, query] of [
+    ['DataWorks 看板', 'dw'], ['DataWorks 看板', 'dwkb'],
+    ['GitHub Actions', 'gha'], ['GitHub Actions', 'gh'],
+  ]) assert.equal(tier(label, query), 1, `${label}: ${query}`);
+  assert.equal(matchFields([['dataworks 看板', 5, 'DataWorks 看板']], searchTerms('dwkb'))?.tier, 1);
+});
+
+test('high-frequency Chinese polyphones match alternative readings', () => {
+  const tier = (text, query) => matchFields([[text, 5]], searchTerms(query))?.tier;
+  for (const [label, query] of [
+    ['调表工具', 'dbgj'], ['调表工具', 'diaobiao'], ['调表工具', 'tbgj'],
+    ['重庆银行', 'cqyh'], ['重庆银行', 'zqyh'], ['重庆银行', 'cqyx'],
+    ['会计报表', 'kjbb'], ['会计报表', 'hjbb'],
+    ['单据中心', 'djzx'], ['单据中心', 'sjzx'],
+  ]) assert.equal(tier(label, query), 1, `${label}: ${query}`);
 });

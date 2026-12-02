@@ -1,6 +1,6 @@
 import { resultAddresses } from './result-labels.mjs';
 import { setupNativePanel, notifyNativePanel } from './panel.mjs';
-import { windowChoices, bindPageWindow, installPageSearch, forgetRecent, searchPages, openSearchPage, switchPreviousTab, searchGroups, groupMembers, chooseGroupPage, openGroup, searchOpenTabs, actOnOpenTab } from './search.mjs';
+import { windowChoices, bindPageWindow, installPageSearch, forgetRecent, searchPages, openSearchPage, switchPreviousTab, searchGroups, groupMembers, chooseGroupPage, openGroup, searchOpenTabs, actOnOpenTab, groupChoicesForRow, moveRowToGroup, closeDuplicateTabs } from './search.mjs';
 import { showGlobalPalette, togglePalette, paletteOwner, dismissFromHost, closePaletteTab } from './palette.mjs';
 import { setupOmnibox } from './omnibox.mjs';
 import {
@@ -41,7 +41,7 @@ import {
 } from './model.mjs';
 
 const popupURL = chrome.runtime.getURL('popup.html');
-const popupActions = new Set(['window-choices', 'bind-window', 'read-window', 'forget-recent', 'search-slice', 'search-first', 'search-pages', 'choose-page', 'search-open-tabs', 'choose-open-tab', 'close-open-tab', 'search-groups', 'group-members', 'choose-group-page', 'open-group', 'activate', 'name-details', 'migration-preview', 'save-name', 'migrate-name', 'try-search', 'open-downloads', 'set-alias', 'site-rule', 'setting']);
+const popupActions = new Set(['window-choices', 'bind-window', 'read-window', 'forget-recent', 'search-slice', 'search-first', 'search-pages', 'choose-page', 'search-open-tabs', 'choose-open-tab', 'close-open-tab', 'close-duplicate-tabs', 'search-groups', 'group-members', 'choose-group-page', 'open-group', 'group-choices', 'move-to-group', 'activate', 'name-details', 'migration-preview', 'save-name', 'migrate-name', 'try-search', 'open-downloads', 'set-alias', 'site-rule', 'shortcut-bypass', 'setting']);
 const firstPages = new Set();
 
 const pausedTabs = new Map();
@@ -70,6 +70,7 @@ const readState = () =>
     triedPageSearch: false,
     homes: {},
     sites: {},
+    shortcutBypassSites: {},
     groupColors: {},
     homeIds: {},
   });
@@ -109,6 +110,20 @@ function describeObservedTab(tab, group, state, marks) {
   return row;
 }
 
+function capMapObject(obj, maxEntries, keepKeys) {
+  const keys = Object.keys(obj);
+  if (keys.length <= maxEntries) return obj;
+  for (const key of keys) {
+    if (Object.keys(obj).length <= maxEntries) break;
+    if (!keepKeys?.has(key)) delete obj[key];
+  }
+  for (const key of Object.keys(obj)) {
+    if (Object.keys(obj).length <= maxEntries) break;
+    delete obj[key];
+  }
+  return obj;
+}
+
 async function readWindow(windowId) {
   const [tabs, groups, state, marks] = await Promise.all([
     chrome.tabs.query({ windowId }),
@@ -116,15 +131,12 @@ async function readWindow(windowId) {
     readState(),
     bookmarks(),
   ]);
-  const session = await chrome.storage.session.get(null);
-  Object.assign(
-    state,
-    await archiveState(
-      tabs.map((t) => t.url),
-      session,
-    ),
-    { skipped: session },
-  );
+  const skipKeys = tabs.map((t) => 'skip.' + t.id);
+  const [skipped, archive] = await Promise.all([
+    skipKeys.length ? chrome.storage.session.get(skipKeys) : {},
+    archiveState(tabs.map((t) => t.url)),
+  ]);
+  Object.assign(state, archive, { skipped });
   const byId = new Map(groups.map((g) => [g.id, g]));
   const rows = tabs
     .sort((a, b) => a.index - b.index)
@@ -142,6 +154,7 @@ async function readWindow(windowId) {
     companion: companionStatus(),
     aliasCount: Object.keys(state.aliases).length,
     triedPageSearch: state.triedPageSearch,
+    shortcutBypassSites: state.shortcutBypassSites || {},
 
     fuzzyGroups: state.fuzzyGroups,
     automatic: state.automatic,
@@ -166,21 +179,18 @@ function scheduleOrganize(delay = 110) {
 
 let dragRetries = 0;
 async function organize() {
-  const [tabs, groups, state, marks, session] = await Promise.all([
+  const [tabs, groups, state, marks] = await Promise.all([
     chrome.tabs.query({ windowType: 'normal' }),
     chrome.tabGroups.query({}),
     readState(),
     bookmarks(),
-    chrome.storage.session.get(null),
   ]);
-  Object.assign(
-    state,
-    await archiveState(
-      tabs.map((t) => t.url),
-      session,
-      true,
-    ),
-  );
+  const sessionKeys = ['groupNames', ...tabs.map((t) => 'skip.' + t.id)];
+  const [session, archive] = await Promise.all([
+    chrome.storage.session.get(sessionKeys),
+    archiveState(tabs.map((t) => t.url), undefined, true),
+  ]);
+  Object.assign(state, archive);
   const observedIds = new Map();
   const windows = new Map();
   const groupsById = new Map(groups.map((g) => [g.id, g]));
@@ -265,13 +275,16 @@ async function organize() {
       homesDirty = true;
     }
   }
-  if (homesDirty || sitesDirty || colorsDirty)
+  if (homesDirty || sitesDirty || colorsDirty) {
+    const activeKeys = new Set([...observed.keys(), ...observedIds.keys()]);
+    const liveGroupNames = new Set(groups.map((g) => g.title?.trim()).filter(Boolean));
     await chrome.storage.local.set({
-      homes: state.homes,
-      homeIds: state.homeIds,
-      sites: state.sites,
-      groupColors: state.groupColors,
+      homes: capMapObject(state.homes, 2000, activeKeys),
+      homeIds: capMapObject(state.homeIds, 2000, activeKeys),
+      sites: capMapObject(state.sites, 500),
+      groupColors: capMapObject(state.groupColors, 300, liveGroupNames),
     });
+  }
   if (JSON.stringify(names) !== JSON.stringify(previous)) {
     await chrome.storage.session.set({ groupNames: names });
     if (state.nativeNames)
@@ -486,13 +499,27 @@ async function popupAction(m) {
   if (m.type === 'search-open-tabs') return searchOpenTabs(m.query, m.windowId, m.copiesOf);
   if (m.type === 'choose-open-tab') return openedPage(actOnOpenTab(m.choice, m.windowId));
   if (m.type === 'close-open-tab') return closePaletteTab(m, () => actOnOpenTab(m.choice, m.windowId, true));
+  if (m.type === 'close-duplicate-tabs') {
+    const res = await closeDuplicateTabs(m.windowId);
+    searchViews.clear();
+    notifyViews();
+    return res;
+  }
+  if (m.type === 'group-choices') return groupChoicesForRow(m.row, m.windowId);
+  if (m.type === 'move-to-group') {
+    const res = await moveRowToGroup(m.choice, m.target, m.windowId);
+    searchViews.clear();
+    scheduleOrganize();
+    notifyViews();
+    return res;
+  }
   if (m.type === 'search-groups') {
     const rows = await searchGroups(m.query, m.windowId);
     return m.withStatus ? { rows, archiveUnavailable: !companionStatus().searchIndex } : rows;
   }
   if (m.type === 'group-members') return groupMembers(m.groupKey, m.query, m.windowId);
   if (m.type === 'choose-group-page') return openedPage(chooseGroupPage(m.groupKey, m.choice, m.windowId));
-  if (m.type === 'open-group') return openGroup(m.groupKey, m.windowId);
+  if (m.type === 'open-group') return openGroup(m.groupKey, m.windowId, { confirmed: m.confirmed === true });
   if (m.type === 'search-first') {
     const [rows, history] = await Promise.all([searchPages(m.query, m.windowId, Infinity, { palette: true, local: true }),
       chrome.permissions.contains({ permissions: ['history'] })]);
@@ -551,6 +578,13 @@ async function popupAction(m) {
       } else delete sites[origin];
       await chrome.storage.local.set({ sites });
       scheduleOrganize();
+    } else if (m.type === 'shortcut-bypass') {
+      const origin = webOrigin(m.origin);
+      if (!origin) throw new Error('这个地址不支持单独配置页内快捷键。');
+      const { shortcutBypassSites } = await chrome.storage.local.get({ shortcutBypassSites: {} });
+      if (m.bypass) shortcutBypassSites[origin] = true;
+      else delete shortcutBypassSites[origin];
+      await chrome.storage.local.set({ shortcutBypassSites: capMapObject(shortcutBypassSites, 500) });
     } else if (
       m.type === 'setting' &&
       Object.hasOwn(DEFAULTS, m.name) &&
@@ -670,7 +704,7 @@ chrome.tabs.onUpdated.addListener((id, change, tab) => {
   if ('groupId' in change || change.url) void toTop(id, { type: 'refresh-title' });
   if ('groupId' in change || change.url || 'pinned' in change || change.status === 'complete')
     scheduleOrganize();
-  if (change.title || change.url || 'groupId' in change || 'pinned' in change) notifyViews();
+  if (change.title || change.url || 'groupId' in change || 'pinned' in change || 'audible' in change) notifyViews();
 });
 chrome.tabs.onRemoved.addListener((id) => {
   forgetTab(id);
@@ -690,6 +724,8 @@ chrome.windows.onFocusChanged.addListener((id) => {
 });
 // Chrome flushes native UUID bindings to its session file shortly after opening a group.
 let firstArchiveRead, settledArchiveRead, lateArchiveRead;
+const groupMeta = new Map();
+const groupSignature = (g) => `${g.windowId}\0${g.title || ''}\0${g.color || ''}\0${!!g.shared}`;
 function nativeGroupsChanged() {
   clearTimeout(firstArchiveRead);
   clearTimeout(settledArchiveRead);
@@ -699,22 +735,37 @@ function nativeGroupsChanged() {
   lateArchiveRead = setTimeout(() => refreshArchive(true), 7000);
 }
 chrome.tabGroups.onCreated.addListener((g) => {
+  groupMeta.set(g.id, groupSignature(g));
   sawGroup(g);
   nativeGroupsChanged();
+  scheduleOrganize();
+  notifyViews();
 });
 chrome.tabGroups.onRemoved.addListener((g) => {
+  groupMeta.delete(g.id);
   forgetGroup(g.id);
   nativeGroupsChanged();
+  scheduleOrganize();
+  notifyViews();
 });
-chrome.tabGroups.onUpdated.addListener(nativeGroupsChanged);
+chrome.tabGroups.onUpdated.addListener((g) => {
+  const sig = groupSignature(g);
+  const prev = groupMeta.get(g.id);
+  groupMeta.set(g.id, sig);
+  if (prev === sig) {
+    // Pure collapse/expand toggles should not rescan LevelDB or re-run tab grouping.
+    notifyViews();
+    return;
+  }
+  nativeGroupsChanged();
+  scheduleOrganize();
+  notifyViews();
+});
 for (const event of [
   chrome.tabs.onMoved,
   chrome.tabs.onAttached,
   chrome.tabs.onDetached,
   chrome.tabs.onReplaced,
-  chrome.tabGroups.onCreated,
-  chrome.tabGroups.onRemoved,
-  chrome.tabGroups.onUpdated,
   chrome.tabGroups.onMoved,
 ]) {
   event.addListener(() => {

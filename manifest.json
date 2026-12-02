@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "页序 · 标签别名与自动归组",
-  "version": "1.20.0",
+  "version": "1.21.0",
   "minimum_chrome_version": "116",
   "description": "在 Chrome 地址栏按熟悉的名字找页面，切回已打开的标签，或打开并找回原分组。",
   "icons": {

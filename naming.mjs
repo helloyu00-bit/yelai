@@ -3,6 +3,7 @@ import { indexBookmarks, matchingBookmarks, preferredBookmark } from './model.mj
 
 const identity = url => archiveKey(url) || pageKey(url);
 const managedChange = '书签已被移动或修改，请重新查看后保存。';
+export const MAX_ORIGINAL_TITLES = 1500;
 
 function foldersIn(tree) {
   const folders = [];
@@ -49,10 +50,12 @@ export async function rememberOriginal(url, title) {
   if (!key || !title?.trim()) return;
   const { originalTitles } = await chrome.storage.local.get({ originalTitles: {} });
   const name = title.trim().slice(0, 1024);
-  if (originalTitles[key] !== name) {
-    originalTitles[key] = name;
-    await chrome.storage.local.set({ originalTitles });
-  }
+  if (originalTitles[key] === name) return;
+  delete originalTitles[key];
+  originalTitles[key] = name;
+  const keys = Object.keys(originalTitles);
+  for (let i = 0; i < keys.length - MAX_ORIGINAL_TITLES; i++) delete originalTitles[keys[i]];
+  await chrome.storage.local.set({ originalTitles });
 }
 
 // Executed under the worker's write queue. A preview never authorizes changing a different bookmark.

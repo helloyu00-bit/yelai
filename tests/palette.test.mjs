@@ -81,3 +81,48 @@ test('one foreground document may prepare, but only the actual shortcut grants a
     assert.equal(await paletteOwner(context, frameSender), null);
   } finally { globalThis.chrome = original; }
 });
+
+test('site-specific shortcut bypass forwards find-page to the page while keeping global shortcut active', async () => {
+  const origin = 'chrome-extension://fixture/';
+  const original = globalThis.chrome;
+  const event = { addListener() {} };
+  const sent = [];
+  const tab = { id: 12, windowId: 4, url: 'https://feishu.example/docs/1', active: true };
+  globalThis.chrome = {
+    runtime: {
+      id: 'fixture',
+      getURL: path => origin + path,
+      getPlatformInfo: async () => ({ os: 'mac' }),
+      onConnect: event,
+    },
+    storage: {
+      local: { get: async () => ({ shortcutBypassSites: { 'https://feishu.example': true } }) },
+      session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      onChanged: event,
+    },
+    windows: {
+      get: async () => ({ id: 4, type: 'normal' }),
+      update: async () => {},
+      onRemoved: event,
+    },
+    tabs: {
+      get: async () => tab,
+      query: async () => [tab],
+      onRemoved: event,
+      onActivated: event,
+      sendMessage: async (_id, message) => {
+        sent.push(message.type);
+        return message.type === 'forward-find-shortcut' ? { forwarded: true } : { visible: true };
+      },
+    },
+  };
+  try {
+    const { togglePalette, showGlobalPalette } = await import('../palette.mjs?bypass-test');
+    await togglePalette(tab);
+    assert.deepEqual(sent, ['forward-find-shortcut']);
+    await showGlobalPalette(4);
+    assert.deepEqual(sent, ['forward-find-shortcut', 'toggle-palette']);
+  } finally {
+    globalThis.chrome = original;
+  }
+});

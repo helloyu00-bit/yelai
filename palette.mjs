@@ -8,13 +8,43 @@ let writes = ready;
 let toggles = Promise.resolve();
 let closingHost;
 let standby;
+let bypassedOrigins = new Set();
+let bypassReady;
+function loadBypassSites() {
+  if (!chrome.storage?.local) return Promise.resolve(bypassedOrigins);
+  bypassReady ??= chrome.storage.local.get({ shortcutBypassSites: {} }).then(state => {
+    bypassedOrigins = new Set(Object.keys(state.shortcutBypassSites || {}).filter(k => state.shortcutBypassSites[k]));
+    return bypassedOrigins;
+  }).catch(() => bypassedOrigins);
+  return bypassReady;
+}
+void loadBypassSites();
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area === 'local' && 'shortcutBypassSites' in changes) {
+    const next = changes.shortcutBypassSites.newValue || {};
+    bypassedOrigins = new Set(Object.keys(next).filter(k => next[k]));
+    bypassReady = Promise.resolve(bypassedOrigins);
+    if (standby?.origin && bypassedOrigins.has(standby.origin)) {
+      standby.port.disconnect();
+      standby = undefined;
+    }
+  }
+});
+function originOf(raw) {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.origin : '';
+  } catch { return ''; }
+}
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'palette-standby') return;
   const sender = port.sender;
   if (sender?.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.tab?.active ||
       sender.tab.incognito || !/^https?:\/\//i.test(sender.url)) return port.disconnect();
+  const origin = originOf(sender.url);
+  if (origin && bypassedOrigins.has(origin)) return port.disconnect();
   standby?.port.disconnect();
-  const entry = { port, tabId: sender.tab.id, windowId: sender.tab.windowId, token: crypto.randomUUID() };
+  const entry = { port, tabId: sender.tab.id, windowId: sender.tab.windowId, origin, token: crypto.randomUUID() };
   standby = entry;
   port.onDisconnect.addListener(() => { if (standby === entry) standby = undefined; });
   port.postMessage({ prepare: entry.token });
@@ -75,7 +105,7 @@ async function openDetached(tab, window, token, resume) {
   }
 }
 
-async function toggle(tab, resume, sourceWindow) {
+async function toggle(tab, resume, sourceWindow, honorSiteBypass = false) {
   await ready;
   if (tab?.incognito || dismissNativePanel()) return;
   if (!tab) {
@@ -97,6 +127,20 @@ async function toggle(tab, resume, sourceWindow) {
     if (result?.dismissed) return;
   } else if (grant) {
     await retire(grant);
+  }
+  if (honorSiteBypass && /^https?:\/\//i.test(tab.url)) {
+    const bypassed = await loadBypassSites();
+    const origin = originOf(tab.url);
+    if (origin && bypassed.has(origin)) {
+      const mac = (await chrome.runtime.getPlatformInfo?.().catch(() => null))?.os === 'mac';
+      const msg = { type: 'forward-find-shortcut', mac };
+      let forwarded = await chrome.tabs.sendMessage(tab.id, msg, { frameId: 0 }).catch(() => null);
+      if (!forwarded && chrome.scripting?.executeScript) {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, files: ['palette-host.js'], injectImmediately: true }).catch(() => {});
+        await chrome.tabs.sendMessage(tab.id, msg, { frameId: 0 }).catch(() => null);
+      }
+      return;
+    }
   }
   const prepared = standby && standby.tabId === tab.id && standby.windowId === tab.windowId ? standby : null;
   if (prepared) standby = undefined;
@@ -166,7 +210,7 @@ export function showGlobalPalette(sourceWindowId) {
 }
 
 export function togglePalette(tab) {
-  return queueToggle(() => toggle(tab));
+  return queueToggle(() => toggle(tab, undefined, undefined, true));
 }
 
 // A content palette disappears with its host tab. Continue on Chrome's chosen neighbor.

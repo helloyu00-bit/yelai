@@ -90,8 +90,8 @@ async function startCompanion() {
         archiveGroups = m.groups;
         archiveBindings = m.bindings;
         archiveTime = Date.now();
-        searchCache = undefined;
-        if (changed)
+        if (changed) {
+          searchCache = undefined;
           void chrome.storage.session
             .set({
               archiveIndex,
@@ -100,6 +100,7 @@ async function startCompanion() {
             })
             .then(() => options?.changed())
             .catch(() => {});
+        }
       } else {
         clearTimeout(retryTimer);
         retryTimer = setTimeout(() => refreshArchive(true), m.status === 'waiting' ? 6500 : 60000);
@@ -155,11 +156,13 @@ export async function savedSearchIndex() {
     const requestId = crypto.randomUUID();
     let timer;
     try {
-      return await new Promise((resolve, reject) => {
+      const rows = await new Promise((resolve, reject) => {
         pendingMembers.set(requestId, { rows: [], resolve, reject });
         timer = setTimeout(() => reject(Error('读取分组超时。')), 12000);
         activePort.postMessage({ op: 'search-index', token, requestId });
       });
+      request.rows = rows;
+      return rows;
     } finally {
       clearTimeout(timer);
       pendingMembers.delete(requestId);
@@ -167,6 +170,12 @@ export async function savedSearchIndex() {
   })().catch(() => { if (searchCache === request) searchCache = undefined; return []; });
   searchCache = request;
   return request.read;
+}
+
+export function peekSavedSearchIndex() {
+  if (searchCache?.rows && Date.now() - searchCache.at < 60000) return searchCache.rows;
+  void savedSearchIndex();
+  return [];
 }
 
 export async function archiveState(urls, session, waitForInitial = false) {

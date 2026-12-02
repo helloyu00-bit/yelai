@@ -1,7 +1,7 @@
 import AppKit
 import WebKit
 
-// This host handles one palette session. Chrome owns its lifetime and all browser data.
+// This host keeps a warm palette window with an idle timeout. Chrome owns all browser data.
 typealias Packet = [String: Any]
 func readBytes(_ count: Int) -> Data? {
     var data = Data()
@@ -46,12 +46,23 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
     var web: WKWebView!
     var window: SearchPanel!
     var callbacks: [Int: (Any?, String?) -> Void] = [:]
+    var assetCache: [String: Data] = [:]
+    var idleWork: DispatchWorkItem?
+    var blurWork: DispatchWorkItem?
     var serial = 0
     var presented = false
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        guard let url = task.request.url, url.host == "panel", let mime = files[url.path],
-              let data = try? Data(contentsOf: resources.appendingPathComponent(String(url.path.dropFirst()))) else {
+        guard let url = task.request.url, url.host == "panel", let mime = files[url.path] else {
+            task.didFailWithError(URLError(.resourceUnavailable)); return
+        }
+        let data: Data
+        if let cached = assetCache[url.path] {
+            data = cached
+        } else if let loaded = try? Data(contentsOf: resources.appendingPathComponent(String(url.path.dropFirst()))) {
+            assetCache[url.path] = loaded
+            data = loaded
+        } else {
             task.didFailWithError(URLError(.resourceUnavailable)); return
         }
         task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: "utf-8"))
@@ -66,11 +77,46 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
                         url?.host == "panel" && url?.path == "/popup.html" ? .allow : .cancel)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { exit(1) }
+    func cancelIdle() {
+        idleWork?.cancel()
+        idleWork = nil
+    }
+    func scheduleIdle() {
+        cancelIdle()
+        let work = DispatchWorkItem { [weak self] in
+            if self?.presented != true { exit(0) }
+        }
+        idleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: work)
+    }
+    func drainCallbacks() {
+        let pending = callbacks
+        callbacks.removeAll()
+        for (_, callback) in pending {
+            callback(nil, "面板已关闭")
+        }
+    }
+    func hidePanel(notify: Bool = true) {
+        blurWork?.cancel()
+        blurWork = nil
+        presented = false
+        drainCallbacks()
+        window.orderOut(nil)
+        if notify {
+            send(["op": "hidden"])
+        }
+        scheduleIdle()
+    }
     @objc func applicationLostFocus(_ notification: Notification) {
         // Input-method candidate windows and native menus may briefly own key status.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            if self.presented && !NSApp.isActive { exit(0) }
+        guard presented else { return }
+        blurWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.presented, !NSApp.isActive else { return }
+            self.hidePanel(notify: true)
         }
+        blurWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
@@ -80,41 +126,68 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
         }
         if op == "ready" {
             present()
-            send(["op":"ready"])
-            replyHandler(true,nil)
+            send(["op": "ready", "reusable": true])
+            replyHandler(true, nil)
         } else if op == "dismiss" {
-            window.orderOut(nil)
-            exit(0)
+            replyHandler(true, nil)
+            hidePanel(notify: true)
         } else {
             serial += 1
             callbacks[serial] = replyHandler
-            send(["op":"request", "id":serial, "request":body])
+            send(["op": "request", "id": serial, "request": body])
         }
     }
     func present() {
+        cancelIdle()
+        blurWork?.cancel()
+        blurWork = nil
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(web)
         presented = true
         web.evaluateJavaScript("document.getElementById('query').focus()")
     }
+    func panelRect(from packet: Packet) -> NSRect? {
+        guard let xNum = packet["left"] as? NSNumber,
+              let yNum = packet["top"] as? NSNumber,
+              let wNum = packet["width"] as? NSNumber,
+              let hNum = packet["height"] as? NSNumber else { return nil }
+        let x = CGFloat(xNum.doubleValue), y = CGFloat(yNum.doubleValue)
+        let w = CGFloat(wNum.doubleValue), h = CGFloat(hNum.doubleValue)
+        let width = min(w, 768), height = min(h, 500)
+        let maxY = NSScreen.screens.first?.frame.maxY ?? 0
+        return NSRect(x: x + (w - width) / 2, y: maxY - y - (h + height) / 2, width: width, height: height)
+    }
     func handle(_ msg: Packet) {
         switch msg["op"] as? String {
         case "reply":
-            if let id = msg["id"] as? Int, let callback = callbacks.removeValue(forKey: id) {
+            if let id = (msg["id"] as? NSNumber)?.intValue, let callback = callbacks.removeValue(forKey: id) {
                 callback(msg["value"], msg["error"] as? String)
             }
-        case "focus": present()
-        case "changed": web.evaluateJavaScript("window.dispatchEvent(new Event('yexu-changed'))")
+        case "show":
+            cancelIdle()
+            blurWork?.cancel()
+            blurWork = nil
+            presented = false
+            drainCallbacks()
+            window.orderOut(nil)
+            if let rect = panelRect(from: msg) {
+                window.setFrame(rect, display: true)
+            }
+            web.load(URLRequest(url: URL(string: origin + "/popup.html?mode=native")!))
+        case "hide":
+            hidePanel(notify: false)
+        case "focus":
+            present()
+        case "changed":
+            if presented {
+                web.evaluateJavaScript("window.dispatchEvent(new Event('yexu-changed'))")
+            }
         default: break
         }
     }
     func setup(_ start: Packet) throws {
-        guard let x = start["left"] as? CGFloat, let y = start["top"] as? CGFloat,
-              let w = start["width"] as? CGFloat, let h = start["height"] as? CGFloat else { exit(1) }
-        let width = min(w,768), height = min(h,500)
-        let rect = NSRect(x:x+(w-width)/2, y:(NSScreen.screens.first?.frame.maxY ?? 0)-y-(h+height)/2,
-                          width:width, height:height)
+        guard let rect = panelRect(from: start) else { exit(1) }
         window = SearchPanel(contentRect:rect, styleMask:.borderless, backing:.buffered, defer:false)
         window.delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(applicationLostFocus(_:)),
@@ -141,7 +214,7 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
 }
 
 guard CommandLine.arguments.count > 1, CommandLine.arguments[1].hasPrefix("chrome-extension://"),
-      let start = receive(), start["op"] as? String == "show", start["version"] as? Int == 1 else { exit(1) }
+      let start = receive(), start["op"] as? String == "show", (start["version"] as? NSNumber)?.intValue == 1 else { exit(1) }
 signal(SIGPIPE,SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

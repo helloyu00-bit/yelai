@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { actOnOpenTab, groupMembers, openSearchPage, searchGroups, searchOpenTabs, searchPages, switchPreviousTab } from '../search.mjs';
-import { openTabOrders, orderedOpenTabs, visitLabel } from '../result-labels.mjs';
+import { actOnOpenTab, bindPageWindow, closeDuplicateTabs, groupChoicesForRow, groupMembers, moveRowToGroup, openSearchPage, searchGroups, searchOpenTabs, searchPages, switchPreviousTab, windowChoices } from '../search.mjs';
+import { highlightSegments, openTabOrders, orderedOpenTabs, visitLabel } from '../result-labels.mjs';
 
 test('open tabs sort across windows by the chosen clock, retaining ties and putting unknown times last', () => {
   const rows = [
@@ -314,4 +314,64 @@ test('search and activation share page identity across a saved group, aliases, h
     assert.equal((await actOnOpenTab(copies[2], 1)).tabId, existing.id);
     assert.equal(calls.created, created);
   });
+
+  await t.test('folder match hint, namedWindow restart recovery, duplicate cleanup and group move work end-to-end', async () => {
+    const folderHits = await searchPages('工作', 1, 10, { local: true });
+    assert.ok(folderHits.some(row => row.matchedFolder === '工作'));
+
+    // Blank search keeps a duplicate background copy of the active tab near the top instead of sinking it.
+    const activeTab = tabs.find(tab => tab.windowId === 1 && tab.active);
+    const bgCopy = { id: 301, index: 5, windowId: 1, url: activeTab.url, title: activeTab.title, active: false, groupId: -1, lastAccessed: 95 };
+    const audibleCopy = { id: 302, index: 6, windowId: 1, url: activeTab.url, title: activeTab.title, active: false, audible: true, groupId: -1, lastAccessed: 94 };
+    tabs.push(bgCopy, audibleCopy);
+    // Invalidate catalog via a failed stale tab check (since test mock pushes directly to tabs without firing onCreated).
+    await assert.rejects(actOnOpenTab({ tabId: 9999, windowId: 1, url: activeTab.url }, 1), /重新选择/);
+    const blankWithCopy = await searchPages('', 1, 10, { local: true });
+    const dupEntry = blankWithCopy.find(row => row.key === activeTab.url);
+    assert.equal(dupEntry.current, false);
+    assert.equal(dupEntry.audible, true);
+    assert.equal(dupEntry.tabId, 301);
+
+    // closeDuplicateTabs closes non-active, non-pinned, non-audible copies while protecting active & audible tabs.
+    const cleaned = await closeDuplicateTabs(1);
+    assert.equal(cleaned.closed >= 1, true);
+    assert.equal(tabs.some(tab => tab.id === 301), false);
+    assert.equal(tabs.some(tab => tab.id === 302), true);
+
+    // Automatic namedWindows recovery after session storage is wiped on restart.
+    local.pageWindows = { [a]: '数据窗口', [closed]: '数据窗口' };
+    session.namedWindows = {};
+    const winInfo = await windowChoices(closed, 1);
+    assert.equal(winInfo.choices.find(c => c.id === 2)?.name, '数据窗口');
+
+    // Move row into existing group 5.
+    groups[0].windowId = 1;
+    chrome.tabGroups.get = async id => groups.find(g => g.id === id) || null;
+    const choices = await groupChoicesForRow({ url: activeTab.url, tabId: activeTab.id, windowId: 1 }, 1);
+    assert.ok(choices.groups.some(g => g.id === 5));
+    await moveRowToGroup({ url: activeTab.url, tabId: activeTab.id, windowId: 1 }, { groupId: 5 }, 1);
+    assert.equal(tabs.find(tab => tab.id === activeTab.id).groupId, 5);
+  });
+});
+
+test('highlightSegments marks literal, Chinese skip and CamelCase initial matches', () => {
+  assert.deepEqual(highlightSegments('数据工厂看板', '工厂'), [
+    { text: '数据', hit: false },
+    { text: '工厂', hit: true },
+    { text: '看板', hit: false },
+  ]);
+  assert.deepEqual(highlightSegments('数据工厂', '数工'), [
+    { text: '数', hit: true },
+    { text: '据', hit: false },
+    { text: '工', hit: true },
+    { text: '厂', hit: false },
+  ]);
+  assert.deepEqual(highlightSegments('DataWorks 看板', 'dw'), [
+    { text: 'D', hit: true },
+    { text: 'ata', hit: false },
+    { text: 'W', hit: true },
+    { text: 'orks 看板', hit: false },
+  ]);
+  assert.equal(highlightSegments('数据工厂', ''), null);
+  assert.equal(highlightSegments('数据工厂', '不存在'), null);
 });
