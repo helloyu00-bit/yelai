@@ -207,8 +207,8 @@ final class Surface: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithRep
         web.navigationDelegate = self
         web.wantsLayer = true
         web.layer?.cornerRadius = 16
-        web.layer?.borderWidth = 1
-        web.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        web.layer?.cornerCurve = .continuous
+        web.focusRingType = .none
         web.layer?.masksToBounds = true
         window.contentView = web
         web.load(URLRequest(url:URL(string:origin+"/popup.html?mode=native")!))

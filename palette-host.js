@@ -25,8 +25,8 @@
         position: fixed; inset: 0; margin: auto; padding: 0; box-sizing: border-box;
         width: min(768px, calc(100vw - 32px)); height: min(504px, calc(100dvh - 32px));
         max-width: none; max-height: none; overflow: hidden; isolation: isolate;
-        background: #fafaf9; color-scheme: light dark; border: 1px solid rgba(25,25,25,.10);
-        border-radius: 16px; box-shadow: 0 18px 56px rgba(0,0,0,.19), 0 3px 12px rgba(0,0,0,.07);
+        background: #fafaf9; color-scheme: light dark; border: 0;
+        border-radius: 16px; box-shadow: 0 12px 36px rgba(0,0,0,.16), 0 2px 8px rgba(0,0,0,.06);
         opacity: 0; transform: translateY(-4px) scale(0.985);
         transition: opacity 120ms cubic-bezier(0.16, 1, 0.3, 1), transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
       }
@@ -39,7 +39,7 @@
       dialog[data-ready]::backdrop { background: rgba(36,36,41,.18); }
       iframe { display: block; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; }
       @media (prefers-color-scheme: dark) {
-        dialog { background: #272826; border-color: rgba(255,255,255,.12); }
+        dialog { background: #272826; }
         dialog[data-ready]::backdrop { background: rgba(0,0,0,.34); }
       }`;
     const dialog = document.createElement('dialog');
