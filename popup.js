@@ -97,7 +97,10 @@ const historyAccess = { permissions: ['history'] };
 let allowHistory = false;
 let rows = [], selection = -1, renderedQuery, pageCursor, nextPage;
 let totalRows = 0;
-const batchSize = 40;
+// Eight rows fit on screen. Keep a second screen ready without building a long
+// list for every keystroke. Subsequent batches still fill the rest of a page.
+const initialRows = 16;
+const batchSize = 64;
 let addresses = new Map();
 let resumed = owner.resume;
 const initialOrder = resumed?.order ?? (await savedOrder).openTabOrder;
@@ -442,16 +445,24 @@ function fillHighlighted(node, text, queryText, prefix = '') {
 }
 
 const iconCacheNodes = new Map();
+const loadingIcons = new WeakSet();
 function loadPageIcon(wrapper, url) {
-  if (wrapper.dataset.iconLoaded === url) return;
+  if (wrapper.dataset.iconLoaded === url || loadingIcons.has(wrapper)) return;
+  loadingIcons.add(wrapper);
   const icon = new Image(18, 18);
   icon.alt = '';
+  const finish = () => loadingIcons.delete(wrapper);
+  icon.onerror = finish;
   icon.onload = () => {
+    finish();
     wrapper.dataset.iconLoaded = url;
     wrapper.replaceChildren(icon);
   };
   if (nativePanel) {
-    nativeCall('icon', { url }).then(src => { if (src) icon.src = src; }).catch(() => {});
+    nativeCall('icon', { url }).then(src => {
+      if (src) icon.src = src;
+      else finish();
+    }).catch(finish);
   } else {
     const local = new URL(chrome.runtime.getURL('/_favicon/'));
     local.searchParams.set('pageUrl', url);
@@ -944,13 +955,19 @@ resultScroll.addEventListener('scroll', () => {
     void ensureRows(Math.min(totalRows, results.childElementCount + batchSize)).then(ok => { if (ok) appendBatch(results.childElementCount + 1); });
 }, { passive: true });
 
+function sameRow(a, b) {
+  if (!b) return false;
+  const fields = Object.keys(a);
+  return fields.length === Object.keys(b).length && fields.every(field => a[field] === b[field]);
+}
 function paintResults(response, key, resetPosition = false, stage = '') {
+  const previousRows = rows, previousTotal = totalRows, previousAddresses = addresses;
   const items = Array.isArray(response) ? response : response.rows;
   totalRows = response.total ?? items.length;
   pageCursor = response.cursor;
   nextPage = undefined;
   const sameSearch = !resetPosition && renderedQuery === key;
-  const previousScroll = resultScroll.scrollTop;
+  const previousScroll = sameSearch ? resultScroll.scrollTop : 0;
   const returning = !scopedGroup && !copyOwner && parentList?.filter === filter && parentList.query === query.value ? parentList : undefined;
   const continuation = resumed?.query === query.value ? resumed : undefined;
   resumed = undefined;
@@ -965,15 +982,24 @@ function paintResults(response, key, resetPosition = false, stage = '') {
   if (next < 0 && (sameSearch || continuation) && filter === 'open')
     next = Math.min(oldIndex, rows.length - 1);
   const retained = sameSearch ? results.childElementCount : 0;
-  const count = listingGroups() ? rows.length : Math.min(rows.length, Math.max(batchSize, retained, next + 1));
-  nearbyIcons.disconnect();
-  visibleTimes.disconnect();
-  const reusableByKey = new Map();
-  for (const child of results.children) {
-    if (child.dataset.rowKey && !reusableByKey.has(child.dataset.rowKey))
-      reusableByKey.set(child.dataset.rowKey, child);
+  const throughSelection = next + (continuation || returning ? initialRows : 1);
+  const count = Math.min(rows.length, Math.max(initialRows, retained, throughSelection));
+  // History and saved groups arrive after local results. Keep the visible DOM,
+  // icons and observers when only the unseen tail changed.
+  const unchanged = sameSearch && stage === 'complete' && totalRows === previousTotal &&
+    count === retained && rows.slice(0, count).every((row, i) =>
+      sameRow(row, previousRows[i]) && addresses.get(row.key) === previousAddresses.get(row.key));
+  if (!unchanged) {
+    nearbyIcons.disconnect();
+    visibleTimes.disconnect();
+    results.children[selection]?.setAttribute('aria-selected', 'false');
+    const reusableByKey = new Map();
+    for (const child of results.children) {
+      if (child.dataset.rowKey && !reusableByKey.has(child.dataset.rowKey))
+        reusableByKey.set(child.dataset.rowKey, child);
+    }
+    results.replaceChildren(renderRange(0, count, reusableByKey));
   }
-  results.replaceChildren(renderRange(0, count, reusableByKey));
   if (listingGroups()) $('list-title').textContent = '分组';
   else if (filter === 'open') $('list-title').textContent = copyOwner ? '同一页面的标签' : '已打开';
   else if (scopedGroup) $('list-title').textContent = '组内页面';
@@ -1494,7 +1520,8 @@ results.addEventListener('pointermove', (event) => {
   const option = event.target.closest('[role=option]');
   if (option && renderedQuery === searchKey()) {
     selectedByUser = renderedQuery;
-    select(Number(option.dataset.index));
+    const index = Number(option.dataset.index);
+    if (selection !== index) select(index);
   }
 });
 results.addEventListener('mousedown', (event) => { if (event.button === 0) event.preventDefault(); });
@@ -1563,12 +1590,15 @@ document.body.hidden = false;
 if (embedded) {
   window.addEventListener('message', event => {
     if (event.source !== window.parent || event.data?.type !== 'yexu-palette-focus') return;
-    query.focus({ preventScroll: true });
+    if (document.activeElement !== query) query.focus({ preventScroll: true });
     window.parent.postMessage({
       // An extension subframe can receive real typing while Chrome reports its document unfocused.
       type: 'yexu-palette-focused', focused: document.activeElement === query,
     }, '*');
   });
+  // The grant has been checked and the input is visible. Do not wait another
+  // round trip to the host to accept the first character.
+  query.focus({ preventScroll: true });
   window.parent.postMessage({ type: 'yexu-palette-ready' }, '*');
 } else if (mode === 'search') {
   query.focus({ preventScroll: true });

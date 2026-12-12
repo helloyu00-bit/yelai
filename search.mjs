@@ -6,6 +6,7 @@ import { archiveState, peekSavedSearchIndex, readSavedGroupMembers, savedSearchI
 import { recentPages, rememberPage, recordClosure, forgetRecentPages, monotonicNow, RECENT_LIFETIME } from './recent.mjs';
 
 let catalog, normalWindows, treeIndex, historyAllowed;
+const recentClosedLimit = 3;
 let openingWrites = Promise.resolve();
 const openingKey = id => 'tabOpened.' + id;
 let actions = Promise.resolve();
@@ -62,7 +63,17 @@ function refresh() {
 function bookmarks() {
   return (treeIndex ??= chrome.bookmarks
     .getTree()
-    .then(indexBookmarks)
+    .then(tree => {
+      // The bookmark index already uses the same page identity as search.
+      // Validate addresses once per tree, not again on every tab change.
+      const index = indexBookmarks(tree);
+      for (const [key, marks] of index) {
+        const usable = marks.filter(mark => webAddress(mark.url));
+        if (usable.length) index.set(key, usable);
+        else index.delete(key);
+      }
+      return index;
+    })
     .catch((error) => {
       treeIndex = undefined;
       throw error;
@@ -160,7 +171,7 @@ export function installPageSearch(historyChanged = () => {}) {
       .catch(() => {});
   });
   chrome.tabs.onUpdated.addListener((id, change, tab) => {
-    if ('url' in change || 'title' in change || 'groupId' in change || 'status' in change || 'pinned' in change) {
+    if ('url' in change || 'title' in change || 'groupId' in change || 'status' in change || 'pinned' in change || 'audible' in change) {
       refresh();
       if (change.url) remember({ ...tab, url: change.url, pendingUrl: undefined }, Date.now()).catch(report);
       else if (change.title || change.status === 'complete') remember(tab).catch(report);
@@ -229,8 +240,7 @@ export function installPageSearch(historyChanged = () => {}) {
     .catch(report);
 }
 
-function entryFor(map, url) {
-  const key = identity(url);
+function entryFor(map, url, key = identity(url)) {
   if (!key) return null;
   if (!map.has(key))
     map.set(key, {
@@ -305,8 +315,9 @@ async function buildCatalog() {
   ]);
   state.namedWindows = await recoverNamedWindows(tabs, namedWindows, state.pageWindows);
   const pages = new Map();
-  for (const r of recent.values()) {
-    if (r.lastAccessed >= Date.now() - RECENT_LIFETIME) Object.assign(entryFor(pages, r.url), r, { recentVisit: true });
+  const cutoff = Date.now() - RECENT_LIFETIME;
+  for (const [key, r] of recent) {
+    if (r.lastAccessed >= cutoff) Object.assign(entryFor(pages, r.url, key), r, { recentVisit: true });
   }
   // URLs from past versions can still identify a closed, previously grouped document.
   for (const url of [...Object.keys(state.homes), ...Object.keys(state.homeIds), ...Object.keys(state.pageWindows)]) {
@@ -315,25 +326,63 @@ async function buildCatalog() {
   for (const [url, alias] of Object.entries(state.aliases)) {
     if (alias && webAddress(url)) entryFor(pages, url).aliases.push(alias);
   }
-  for (const marks of index.values()) {
-    for (const mark of marks) {
-      if (webAddress(mark.url)) entryFor(pages, mark.url).marks.push(mark);
-    }
+  // A new tab snapshot is cheap even with a large bookmark tree. Look up the
+  // marks on the live rows directly, and expand the rest only on a real query.
+  const liveOnly = new Map();
+  for (const tab of tabs) {
+    const url = tabAddress(tab);
+    const key = identity(url);
+    if (!key) continue;
+    const entry = pages.get(key) ?? entryFor(liveOnly, index.get(key)?.[0].url ?? url, key);
+    entry.tabs.push(tab);
   }
-  for (const tab of tabs) entryFor(pages, tabAddress(tab))?.tabs.push(tab);
-  Object.assign(state, await archiveState([...pages.keys()]));
-  return { pages, tabs, groups: new Map(groups.map((g) => [g.id, g])), state };
+  const first = new Map(), closed = [];
+  for (const entry of pages.values()) {
+    if (entry.tabs.length) first.set(entry.key, entry);
+    else if (entry.closedAt) closed.push(entry);
+  }
+  for (const entry of closed.sort((a, b) => b.closedAt - a.closedAt).slice(0, recentClosedLimit))
+    first.set(entry.key, entry);
+  for (const [key, entry] of liveOnly) first.set(key, entry);
+  for (const [key, entry] of first) entry.marks = index.get(key) ?? entry.marks;
+
+  function allPages() {
+    // Keep the original order (recent, saved, bookmarks, remaining tabs)
+    // and the exact same tab objects when the first keystroke arrives.
+    for (const [key, marks] of index) {
+      if (liveOnly.has(key)) pages.set(key, liveOnly.get(key));
+      entryFor(pages, marks[0].url, key).marks = marks;
+    }
+    for (const [key, entry] of liveOnly) pages.set(key, entry);
+    return pages;
+  }
+  return { first, allPages, tabs, groups: new Map(groups.map(g => [g.id, g])), state };
 }
 
-function pageCatalog() {
-  if (!catalog) {
-    const built = buildCatalog();
-    catalog = built;
-    built.catch(() => {
-      if (catalog === built) refresh();
-    });
+async function withArchive(source, quick) {
+  const { first, allPages, ...data } = await source;
+  const pages = quick ? first : allPages();
+  const archive = await archiveState([...pages.keys()]);
+  return { ...data, pages, state: { ...data.state, ...archive } };
+}
+
+function pageCatalog(quick = false) {
+  const snapshot = catalog ??= { source: buildCatalog() };
+  if (quick && !snapshot.quick && snapshot.full) {
+    snapshot.quick = Promise.all([snapshot.source, snapshot.full])
+      .then(([source, full]) => ({ ...full, pages: source.first }));
   }
-  return catalog;
+  const view = quick ? 'quick' : 'full';
+  return snapshot[view] ??= withArchive(snapshot.source, quick).catch(error => {
+    if (catalog === snapshot) refresh();
+    throw error;
+  });
+}
+
+// Only an authenticated launcher may start the first lookup. Share the in-flight
+// catalog with the UI. A failed read invalidates it so the UI can retry.
+export function prepareFirstPage() {
+  if (!catalog) void pageCatalog(true).catch(() => {});
 }
 
 function normalized(s) {
@@ -357,7 +406,8 @@ function preferred(tabs, windowId, id) {
 }
 
 function describeResult(entry, windowId, data, historicalTitles, preferAlternate = false) {
-  const bound = data.state.pageWindows?.[identity(entry.url)];
+  const pageId = identity(entry.url);
+  const bound = data.state.pageWindows?.[pageId];
   const inBoundWindow = bound && entry.tabs.filter(tab => data.state.namedWindows?.[tab.windowId] === bound);
   const candidates = inBoundWindow?.length ? inBoundWindow : entry.tabs;
   const nonCurrent = preferAlternate && candidates.length > 1
@@ -369,7 +419,6 @@ function describeResult(entry, windowId, data, historicalTitles, preferAlternate
   const group = liveGroup ? groupName(liveGroup) : home?.name || '';
   const color = COLORS[liveGroup?.color || home?.color] || '';
   const alias = (tab && data.state.aliases[pageKey(tabAddress(tab))]) || entry.aliases[0];
-  const pageId = identity(entry.url);
   const bookmark = preferredBookmark(entry.marks, group, data.state.bookmarkChoices?.[pageId]);
   // An applied native title can already contain the group. The picker has a separate group label.
   const rawTitle = tab?.title || entry.title || historicalTitles[0] || '';
@@ -470,10 +519,11 @@ function resultFor(entry, query, terms, windowId, data, historicalTitles, exactA
   return { result: decorated, ...match };
 }
 
-async function historyForText(text, limit) {
+async function historyForText(text, limit, signal) {
   let maxResults = Number.isFinite(limit) ? Math.min(100, Math.max(30, limit * 4)) : 256;
   for (;;) {
     const hits = await chrome.history.search({ text, startTime: 0, maxResults });
+    if (signal?.aborted) return [];
     if (Number.isFinite(limit) || hits.length < maxResults) return hits;
     maxResults *= 2;
   }
@@ -491,7 +541,7 @@ function recentHistoryTitles() {
   }
   return historyIndex.read;
 }
-async function historyMatches(query, limit) {
+async function historyMatches(query, limit, signal) {
   if (!query) return [];
   historyAllowed ??= chrome.permissions.contains({ permissions: ['history'] });
   if (!(await historyAllowed) || !chrome.history) return [];
@@ -500,9 +550,10 @@ async function historyMatches(query, limit) {
   try {
     const revision = historyRevision, terms = searchTerms(query);
     await ensurePinyin(terms);
-    const [hits, index] = await Promise.all([Promise.all(variants.map(text => historyForText(text, limit))),
+    if (signal?.aborted) return [];
+    const [hits, index] = await Promise.all([Promise.all(variants.map(text => historyForText(text, limit, signal))),
       terms.some(t => t.phonetic || t.ideographs) ? recentHistoryTitles() : []]);
-    if (revision !== historyRevision) return [];
+    if (signal?.aborted || revision !== historyRevision) return [];
     return [...hits.flat().filter(r => webAddress(r.url)),
       ...index.filter(row => matchFields([[row.title, 4, row.raw]], terms)).map(row => row.hit)];
   } catch {
@@ -528,13 +579,15 @@ function archivePages(members, groups) {
   return pages;
 }
 
-export async function searchPages(text, windowId, limit = Infinity, { palette = false, local = false, fastArchive = false } = {}) {
+export async function searchPages(text, windowId, limit = Infinity, { palette = false, local = false, fastArchive = false, signal } = {}) {
   const query = normalized(text);
   const terms = searchTerms(query);
   await ensurePinyin(terms);
   limit = Math.max(1, Number(limit) || 1);
-  const [data, history, members] = await Promise.all([pageCatalog(), local ? [] : historyMatches(query, limit),
+  signal?.throwIfAborted();
+  const [data, history, members] = await Promise.all([pageCatalog(!query), local ? [] : historyMatches(query, limit, signal),
     query && !local ? (fastArchive ? peekSavedSearchIndex() : savedSearchIndex()) : []]);
+  signal?.throwIfAborted();
   const archived = members.length ? archivePages(members, data.state.archiveGroups) : new Map();
   const extras = new Map(), historyByKey = new Map();
   for (const hit of history) {
@@ -548,6 +601,7 @@ export async function searchPages(text, windowId, limit = Infinity, { palette = 
   const extraState = extras.size
     ? { ...data.state, ...(await archiveState([...extras.keys()])) }
     : null;
+  signal?.throwIfAborted();
   const ranked = [], closed = [];
   const typed = webAddress(typeof text === 'string' ? text.trim() : '');
   const typedKey = typed && identity(typed);
@@ -620,7 +674,7 @@ export async function searchPages(text, windowId, limit = Infinity, { palette = 
       a.result.title.localeCompare(b.result.title),
   );
   const rows = ranked.slice(0, limit).map(r => r.result);
-  if (closed.length) for (const entry of closed.sort((a,b) => b.closedAt - a.closedAt).slice(0,3)) {
+  if (closed.length) for (const entry of closed.sort((a, b) => b.closedAt - a.closedAt).slice(0, recentClosedLimit)) {
     if (rows.length < limit) rows.push({ ...describeResult(entry, windowId, data, []), recentlyClosed: true });
   }
   return rows;
@@ -630,10 +684,11 @@ async function activateLive(tab, active, sourceWindowId) {
   if (active) {
     // The issuing window knows which document the user is leaving, even when Chrome
     // does not emit a tab activation for a cross-window focus change.
-    const [origin] = await chrome.tabs.query({ windowId: sourceWindowId, active: true });
-    if (origin && origin.id !== tab.id)
-      await accessed(origin, monotonicNow());
-    const win = await chrome.windows.get(tab.windowId);
+    const [[origin], win] = await Promise.all([
+      chrome.tabs.query({ windowId: sourceWindowId, active: true }),
+      chrome.windows.get(tab.windowId),
+    ]);
+    if (origin && origin.id !== tab.id) await accessed(origin, monotonicNow());
     const updated = await chrome.tabs.update(tab.id, { active: true });
     if (win.state === 'minimized') await chrome.windows.update(updated.windowId, { state: 'normal' });
     await chrome.windows.update(updated.windowId, { focused: true });
@@ -786,7 +841,7 @@ export function switchPreviousTab(windowId) {
 }
 
 export async function searchOpenTabs(text, windowId, copiesOf) {
-  const data = await pageCatalog();
+  const data = await pageCatalog(true);
   await openingWrites;
   const openings = await (data.openingTimes ??= chrome.storage.session
     .get(data.tabs.map(tab => openingKey(tab.id)))
@@ -1015,18 +1070,10 @@ export async function openGroup(key, windowId, { confirmed = false } = {}) {
     const wins = new Map(windows.filter(w => !w.incognito).map(w => [w.id, w]));
     const dest = wins.get(windowId) || [...wins.values()].find(w => w.focused) || [...wins.values()][0];
     if (!dest) throw Error('请先打开普通 Chrome 窗口。');
-    const createdIds = [];
+    // The archive already owns the group ID. Creating a lookalike here makes
+    // Chrome save a second group, and only the newly opened tabs land in it.
     for (const row of missing) {
-      const tab = await chrome.tabs.create({ url: webAddress(row.url), windowId: dest.id, active: false });
-      if (tab?.id != null) createdIds.push(tab.id);
-    }
-    if (createdIds.length && chrome.tabs.group) {
-      const savedEntry = data.state.archiveGroups?.[group.savedId];
-      const rawColor = savedEntry?.color && Object.hasOwn(COLORS, savedEntry.color) ? savedEntry.color : 'blue';
-      const gid = await chrome.tabs.group({ tabIds: createdIds, createProperties: { windowId: dest.id } }).catch(() => null);
-      if (gid != null) {
-        await chrome.tabGroups?.update?.(gid, { title: group.name, color: rawColor, collapsed: false })?.catch?.(() => {});
-      }
+      await chrome.tabs.create({ url: webAddress(row.url), windowId: dest.id, active: false });
     }
     refresh();
   }

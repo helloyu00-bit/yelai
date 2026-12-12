@@ -12,7 +12,7 @@
   }
 
   const frameURL = chrome.runtime.getURL('popup.html?mode=palette');
-  let standby, lease, prepareTimer, preloadingBlocked = false;
+  let standby, lease, prepareTimer, prepareAt = Infinity, preloadingBlocked = false;
 
   function createShell(token, parent) {
     const host = document.createElement('div');
@@ -27,10 +27,12 @@
         max-width: none; max-height: none; overflow: hidden; isolation: isolate;
         background: #fafaf9; color-scheme: light dark; border: 0;
         border-radius: 16px; box-shadow: 0 12px 36px rgba(0,0,0,.16), 0 2px 8px rgba(0,0,0,.06);
-        opacity: 0; transform: translateY(-4px) scale(0.985);
-        transition: opacity 120ms cubic-bezier(0.16, 1, 0.3, 1), transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+        opacity: 0; transform: translateY(-2px);
+        transition: transform 80ms cubic-bezier(0.16, 1, 0.3, 1);
       }
-      dialog::backdrop { background: transparent; transition: background-color 120ms ease; }
+      /* Resolve the frame size while idle, without a visible or focusable dialog. */
+      dialog:not([open]) { display: block; visibility: hidden; pointer-events: none; contain: strict; }
+      dialog::backdrop { background: transparent; transition: background-color 90ms ease; }
       dialog[data-ready] { opacity: 1; transform: none; }
       @media (prefers-reduced-motion: reduce) {
         dialog, dialog::backdrop { transition: none; }
@@ -56,6 +58,7 @@
 
   function releaseStandby() {
     clearTimeout(prepareTimer);
+    prepareAt = Infinity;
     standby?.host.remove();
     standby = undefined;
     lease?.disconnect();
@@ -63,9 +66,17 @@
   }
 
   function prepare(immediate = false) {
+    if (visible || lease || preloadingBlocked || document.readyState === 'loading' ||
+        document.hidden || !document.hasFocus()) return;
+    // Let a quick pass through tabs settle. A slow image or video shouldn't
+    // hold up preparation indefinitely, and later focus events mustn't reset it.
+    const delay = immediate === true ? 0 : document.readyState === 'complete' ? 60 : 320;
+    const due = performance.now() + delay;
+    if (due >= prepareAt) return;
     clearTimeout(prepareTimer);
-    if (visible || lease || preloadingBlocked || document.readyState !== 'complete' || document.hidden || !document.hasFocus()) return;
+    prepareAt = due;
     prepareTimer = setTimeout(() => {
+      prepareAt = Infinity;
       // Focus may have moved to another app during this delay. The worker still
       // checks that this is an active tab, and gives the lease to just one page.
       if (visible || lease || !document.documentElement || !chrome.runtime?.id) return;
@@ -79,7 +90,7 @@
         void chrome.runtime.lastError;
         if (port === lease) releaseStandby();
       });
-    }, immediate === true ? 0 : 220);
+    }, delay);
   }
 
   document.addEventListener('securitypolicyviolation', event => {
@@ -88,6 +99,7 @@
       releaseStandby();
     }
   });
+  document.addEventListener('DOMContentLoaded', prepare, { once: true });
   window.addEventListener('load', prepare, { once: true });
   window.addEventListener('focus', prepare);
   window.addEventListener('pageshow', prepare);
@@ -105,15 +117,21 @@
     }
     // Chrome can dispatch the command before the page regains focus after closing
     // a launcher or activating a window. Wait only on that path.
-    if (!document.hasFocus() && !document.hidden) {
+    if (!document.hasFocus() || document.hidden) {
       await new Promise(resolve => {
+        // Returning from another app can deliver focus and visibility in either order.
         const done = () => {
           clearTimeout(timer);
-          window.removeEventListener('focus', done);
+          window.removeEventListener('focus', check);
+          document.removeEventListener('visibilitychange', check);
           resolve();
         };
+        const check = () => {
+          if (!document.hidden && document.hasFocus()) done();
+        };
         const timer = setTimeout(done, 100);
-        window.addEventListener('focus', done, {once: true});
+        window.addEventListener('focus', check);
+        document.addEventListener('visibilitychange', check);
       });
     }
     if (!document.hasFocus() || document.hidden || !document.documentElement) {
@@ -142,7 +160,12 @@
       listeners.abort();
       clearTimeout(focusRetry);
       clearTimeout(timer);
-      if (dialog.open) dialog.close();
+      if (dialog.open) {
+        // Move focus out of the extension iframe before removing its browsing
+        // context. Otherwise Chrome can leave the active tab unfocused after Esc.
+        if (restore && shadow.activeElement === frame) dialog.focus({ preventScroll: true });
+        dialog.close();
+      }
       host.remove();
       if (reportedReady) {
         void chrome.runtime.sendMessage({ type: 'palette-dismiss', paletteToken: token }).catch(() => {});
@@ -159,7 +182,7 @@
     }
 
     visible = { close, token, focus() {
-      frame.focus({ preventScroll: true });
+      if (shadow.activeElement !== frame) frame.focus({ preventScroll: true });
       frame.contentWindow.postMessage({ type: 'yexu-palette-focus' }, extensionOrigin);
     } };
     window.addEventListener('message', event => {
@@ -170,8 +193,7 @@
           break;
         case 'yexu-palette-ready':
           dialog.dataset.ready = '';
-          frame.focus({ preventScroll: true });
-          frame.contentWindow.postMessage({ type: 'yexu-palette-focus' }, extensionOrigin);
+          visible.focus();
           break;
         case 'yexu-palette-focused':
           if (!event.data.focused || shadow.activeElement !== frame) {

@@ -1,6 +1,6 @@
 import { resultAddresses } from './result-labels.mjs';
 import { setupNativePanel, notifyNativePanel } from './panel.mjs';
-import { windowChoices, bindPageWindow, installPageSearch, forgetRecent, searchPages, openSearchPage, switchPreviousTab, searchGroups, groupMembers, chooseGroupPage, openGroup, searchOpenTabs, actOnOpenTab, groupChoicesForRow, moveRowToGroup, closeDuplicateTabs } from './search.mjs';
+import { windowChoices, bindPageWindow, installPageSearch, prepareFirstPage, forgetRecent, searchPages, openSearchPage, switchPreviousTab, searchGroups, groupMembers, chooseGroupPage, openGroup, searchOpenTabs, actOnOpenTab, groupChoicesForRow, moveRowToGroup, closeDuplicateTabs } from './search.mjs';
 import { showGlobalPalette, togglePalette, paletteOwner, dismissFromHost, closePaletteTab } from './palette.mjs';
 import { setupOmnibox } from './omnibox.mjs';
 import {
@@ -464,7 +464,14 @@ function publishRows(rows, windowId) {
   while (searchViews.size > 4) searchViews.delete(searchViews.keys().next().value);
   return pageSlice(view);
 }
-async function popupAction(m) {
+// A result from an older keystroke will be discarded by the panel. Stop its
+// history expansion and ranking too, without affecting another window or the omnibox.
+const panelSearches = new Map();
+async function popupAction(m, panelId = m.windowId) {
+  if (m.type === 'search-first' || m.type === 'search-pages' || m.type === 'search-open-tabs' ||
+      m.type === 'search-groups' || m.type === 'group-members') {
+    panelSearches.get(panelId)?.abort();
+  }
   if (m.type === 'window-choices') return windowChoices(m.url, m.windowId);
   if (m.type === 'bind-window') {
     await bindPageWindow(m.url, m.target, m.name);
@@ -520,14 +527,24 @@ async function popupAction(m) {
   if (m.type === 'group-members') return groupMembers(m.groupKey, m.query, m.windowId);
   if (m.type === 'choose-group-page') return openedPage(chooseGroupPage(m.groupKey, m.choice, m.windowId));
   if (m.type === 'open-group') return openGroup(m.groupKey, m.windowId, { confirmed: m.confirmed === true });
-  if (m.type === 'search-first') {
-    const [rows, history] = await Promise.all([searchPages(m.query, m.windowId, Infinity, { palette: true, local: true }),
-      chrome.permissions.contains({ permissions: ['history'] })]);
-    return { ...(m.paged ? publishRows(rows, m.windowId) : { rows }), more: history || companionStatus().installed };
-  }
-  if (m.type === 'search-pages') {
-    const rows = await searchPages(m.query, m.windowId, Infinity, { palette: true, local: m.local === true });
-    return m.paged ? publishRows(rows, m.windowId) : rows;
+  if (m.type === 'search-first' || m.type === 'search-pages') {
+    const first = m.type === 'search-first';
+    const request = new AbortController();
+    panelSearches.set(panelId, request);
+    try {
+      const [rows, history] = await Promise.all([
+        searchPages(m.query, m.windowId, Infinity, {
+          palette: true, local: first || m.local === true, signal: request.signal,
+        }),
+        first && chrome.permissions.contains({ permissions: ['history'] }),
+      ]);
+      request.signal.throwIfAborted();
+      const result = m.paged ? publishRows(rows, m.windowId) : { rows };
+      if (first) return { ...result, more: history || companionStatus().installed };
+      return m.paged ? result : rows;
+    } finally {
+      if (panelSearches.get(panelId) === request) panelSearches.delete(panelId);
+    }
   }
   if (m.type === 'choose-page') return openedPage(openSearchPage(m.choice, m.windowId));
   if (m.type === 'read-window') {
@@ -652,13 +669,15 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
   let task;
   const popupMessage = popupActions.has(m.type);
   if (sender.url === popupURL && !(sender.frameId > 0) && popupMessage) {
-    task = popupAction(m);
+    task = popupAction(m, sender.documentId);
   } else if (sender.url?.startsWith(popupURL + '?mode=') &&
              (popupMessage || m.type === 'palette-context' || m.type === 'palette-dismiss')) {
     task = paletteOwner(m, sender).then(owner => {
       if (!owner) throw new Error('搜索窗口已关闭。');
+      if (m.type === 'palette-context' && !owner.resume) prepareFirstPage();
+      if (m.type === 'palette-dismiss') panelSearches.get(sender.documentId)?.abort();
       if (!popupMessage) return owner;
-      return popupAction({ ...m, windowId: owner.windowId });
+      return popupAction({ ...m, windowId: owner.windowId }, sender.documentId);
     });
   } else if (sender.tab && m.type === 'palette-dismiss') {
     task = dismissFromHost(m, sender);
